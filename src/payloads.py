@@ -8,6 +8,11 @@ A "payload" is a saved scrape job. It is stored as a small dictionary:
         "url": "https://example.com",
         "options": ["title", "links"],     # what to scrape
         "selector": null,                   # CSS selector, only for "css"
+        "click": {                          # optional: click a button first
+            "xpath": "/html/body/div[2]/div[2]/button",
+            "wait": 12,                     # seconds to wait before clicking
+            "show_browser": false
+        },
         "created": "2026-12-19 21:30:00"
     }
 
@@ -60,13 +65,14 @@ def save_payloads(payloads):
         json.dump(payloads, f, indent=4)
 
 
-def add_payload(name, url, options, selector=None):
+def add_payload(name, url, options, selector=None, click=None):
     """Create a new payload, save it, and return it."""
     payload = {
         "name": name,
         "url": url,
         "options": options,
         "selector": selector,
+        "click": click,
         "created": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }
     payloads = load_payloads()
@@ -125,4 +131,7 @@ def describe_options(payload):
             parts.append(f"CSS: {payload.get('selector')}")
         else:
             parts.append(SCRAPE_OPTIONS.get(option, option))
+    click = payload.get("click")
+    if click:
+        parts.append(f"click after {click.get('wait', 0):g}s")
     return ", ".join(parts)

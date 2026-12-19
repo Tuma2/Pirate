@@ -5,6 +5,10 @@ Uses two libraries:
   - requests:       downloads the page (like a browser would)
   - BeautifulSoup:  reads the HTML so we can find titles, links, etc.
 
+If a payload has a "click" step (click a button after waiting a few
+seconds), the page is opened in a real browser with Selenium instead,
+because requests can only download HTML - it can't click anything.
+
 Every scraped item is turned into the same simple shape:
 
     {"type": "link", "text": "About us", "url": "https://example.com/about"}
@@ -16,6 +20,7 @@ import csv
 import json
 import os
 import re
+import time
 from datetime import datetime
 from urllib.parse import urljoin, urlparse
 from urllib.robotparser import RobotFileParser
@@ -23,7 +28,7 @@ from urllib.robotparser import RobotFileParser
 import requests
 from bs4 import BeautifulSoup
 
-from banner import BOLD, CYAN, RESET, YELLOW
+from banner import BLUE, BOLD, CYAN, RESET, YELLOW, good, warning
 
 # Pretend to be a normal web browser. Some sites block requests that
 # don't send a User-Agent, or that send Python's default one.
@@ -44,6 +49,12 @@ RESULTS_DIR = os.path.join(BASE_DIR, "results")
 # When printing, show at most this many items per section so a huge page
 # doesn't flood the terminal. Saved files always contain everything.
 MAX_PRINT = 50
+
+
+# Browser settings (only used by payloads with a click step).
+BROWSER_PAGE_TIMEOUT = 30   # seconds to wait for the page to load
+BUTTON_FIND_TIMEOUT = 10    # seconds to look for the button after waiting
+AFTER_CLICK_WAIT = 3        # seconds to let the page update after the click
 
 
 class ScrapeError(Exception):
@@ -110,6 +121,113 @@ def fetch_page(url):
     # Give BeautifulSoup the raw bytes: it reads the page's own <meta charset>
     # and decodes accents and curly quotes correctly.
     return BeautifulSoup(response.content, "html.parser")
+
+
+def start_browser(show_browser):
+    """Start Chrome, or Edge if Chrome isn't available, and return it.
+
+    Selenium downloads the matching "driver" program automatically the
+    first time, so all you need is Chrome or Edge installed.
+    """
+    # Imported here so Maphinga still runs without Selenium installed,
+    # as long as you don't use a click step.
+    try:
+        from selenium import webdriver
+        from selenium.common.exceptions import WebDriverException
+    except ImportError:
+        raise ScrapeError("Selenium is not installed. Run: pip install -r requirements.txt")
+
+    browsers = [
+        ("Chrome", webdriver.ChromeOptions, webdriver.Chrome),
+        ("Edge", webdriver.EdgeOptions, webdriver.Edge),
+    ]
+    for name, make_options, make_driver in browsers:
+        options = make_options()
+        if not show_browser:
+            options.add_argument("--headless=new")   # run without a window
+        options.add_argument(f"--user-agent={HEADERS['User-Agent']}")
+        options.add_argument("--log-level=3")         # keep the terminal quiet
+        options.add_experimental_option("excludeSwitches", ["enable-logging"])
+        try:
+            return make_driver(options=options)
+        except WebDriverException:
+            continue  # this browser didn't start; try the next one
+    raise ScrapeError("Could not start Chrome or Edge. Make sure one of them is installed.")
+
+
+def countdown(seconds):
+    """Show a live countdown on one line, e.g. "[*] Clicking in 12s"."""
+    for remaining in range(int(seconds), 0, -1):
+        print(f"\r{BLUE}[*]{RESET} Clicking the button in {remaining:>3}s ", end="", flush=True)
+        time.sleep(1)
+    time.sleep(seconds - int(seconds))  # any leftover fraction, e.g. 0.5s
+    print("\r" + " " * 45 + "\r", end="")  # wipe the countdown line
+
+
+def fetch_page_with_browser(url, click):
+    """Open url in a real browser, wait, click a button, then return the
+    page as a BeautifulSoup object.
+
+    click is the payload's click step, e.g.
+        {"xpath": "/html/body/div[2]/div[2]/button", "wait": 12, "show_browser": False}
+
+    If the button can't be found or clicked we show a warning and still
+    scrape the page as it is, rather than giving up.
+    """
+    from selenium.common.exceptions import (
+        ElementClickInterceptedException,
+        TimeoutException,
+        WebDriverException,
+    )
+    from selenium.webdriver.common.by import By
+    from selenium.webdriver.support import expected_conditions as EC
+    from selenium.webdriver.support.ui import WebDriverWait
+
+    driver = start_browser(click.get("show_browser", False))
+    try:
+        driver.set_page_load_timeout(BROWSER_PAGE_TIMEOUT)
+        driver.get(url)  # waits until the page has loaded
+
+        # If the site can't be reached, the browser shows its own error page
+        # (the "This site can't be reached" one) instead of raising an error.
+        # That page has an element with the id "main-frame-error".
+        if driver.find_elements(By.ID, "main-frame-error"):
+            raise ScrapeError("Could not connect. Check your internet connection and the URL.")
+
+        # 1. Wait the chosen number of seconds after landing on the page.
+        countdown(click.get("wait", 0))
+
+        # 2. Find the button by its XPath and click it.
+        xpath = click["xpath"]
+        try:
+            button = WebDriverWait(driver, BUTTON_FIND_TIMEOUT).until(
+                EC.element_to_be_clickable((By.XPATH, xpath))
+            )
+            try:
+                button.click()
+            except ElementClickInterceptedException:
+                # Something (like a popup) is covering the button, so we
+                # click it with JavaScript instead, which ignores overlays.
+                driver.execute_script("arguments[0].click();", button)
+            good(f"Clicked the button at {xpath}")
+            # 3. Give the page a moment to react to the click.
+            time.sleep(AFTER_CLICK_WAIT)
+        except TimeoutException:
+            warning(f"No clickable button found at {xpath}. Scraping the page as it is.")
+
+        html = driver.page_source
+    except TimeoutException:
+        raise ScrapeError(f"The page took longer than {BROWSER_PAGE_TIMEOUT} seconds to load.")
+    except WebDriverException as e:
+        # Browser errors can be very long; the first line is enough.
+        message = (e.msg or str(e)).splitlines()[0]
+        if "ERR_NAME_NOT_RESOLVED" in message or "ERR_INTERNET_DISCONNECTED" in message:
+            raise ScrapeError("Could not connect. Check your internet connection and the URL.")
+        raise ScrapeError(f"Browser error: {message}")
+    finally:
+        driver.quit()  # always close the browser, even after an error
+
+    return BeautifulSoup(html, "html.parser")
 
 
 def clean(text):
@@ -204,7 +322,11 @@ def run_payload(payload):
     CSS selector is invalid.
     """
     url = payload["url"]
-    soup = fetch_page(url)
+    # Payloads with a click step need a real browser; the rest use requests.
+    if payload.get("click"):
+        soup = fetch_page_with_browser(url, payload["click"])
+    else:
+        soup = fetch_page(url)
 
     results = {}
     for option in payload["options"]:

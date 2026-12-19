@@ -56,6 +56,23 @@ A typical first run:
 
 Payloads are saved, so next time you can go straight to 4.
 
+### Clicking a button before scraping
+
+Some pages only show their content after you click something (a
+"Continue" button, a cookie banner, "Load more"...). When creating a payload,
+answer **y** to *Click a button on the page before scraping?* and give:
+
+- the button's **XPath**, e.g. `/html/body/div[2]/div[2]/button`
+  (in Chrome: right-click the button → Inspect → right-click the
+  highlighted code → Copy → Copy full XPath)
+- how many **seconds to wait** after the page loads (default 12)
+- whether to **show the browser window** while it runs
+
+Payloads with a click step open the page in a real browser (Chrome, or Edge
+if Chrome isn't installed) using Selenium, so you need one of those
+installed. If the button isn't found, Maphinga warns you and scrapes the
+page as it is.
+
 ### Typed commands (optional)
 
 If you prefer Metasploit-style commands, they work too:

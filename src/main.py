@@ -145,7 +145,28 @@ def cmd_create_payload(args):
             if not selector:
                 error("The selector can't be empty.")
 
-    # 4. A name. Must be new, and not just a number (numbers are used
+    # 4. Optional click step: wait some seconds after the page loads, then
+    #    click a button (found by its XPath) before scraping.
+    click = None
+    if ask_yes_no("[?] Click a button on the page before scraping?"):
+        xpath = ""
+        while not xpath:
+            xpath = ask("[?] Button XPath (e.g. /html/body/div[2]/div[2]/button):")
+            if not xpath:
+                error("The XPath can't be empty.")
+        while True:
+            answer = ask("[?] Seconds to wait after the page loads [12]:") or "12"
+            try:
+                wait = float(answer)
+                if wait >= 0:
+                    break
+            except ValueError:
+                pass
+            error("Please enter a number of seconds, e.g. 12.")
+        show = ask_yes_no("[?] Show the browser window while it runs?")
+        click = {"xpath": xpath, "wait": wait, "show_browser": show}
+
+    # 5. A name. Must be new, and not just a number (numbers are used
     #    by "use 1" to mean "the first payload").
     while True:
         name = ask("[?] Payload name:")
@@ -158,7 +179,7 @@ def cmd_create_payload(args):
         else:
             break
 
-    payload = payloads.add_payload(name, url, chosen, selector)
+    payload = payloads.add_payload(name, url, chosen, selector, click)
     good(f"Payload '{payload['name']}' saved ({payloads.describe_options(payload)}).")
     info("Choose 4 to run it now, or 3 to select it.")
 
