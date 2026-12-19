@@ -147,8 +147,11 @@ def cmd_create_payload(args):
 
     # 4. Optional click step: wait some seconds after the page loads, then
     #    click a button (found by its XPath) before scraping.
+    #    Not asked when "Video" is the only choice: the video option already
+    #    has its button, XPath and wait built in (see scraper.py).
     click = None
-    if ask_yes_no("[?] Click a button on the page before scraping?"):
+    only_video = chosen == ["video"]
+    if not only_video and ask_yes_no("[?] Click a button on the page before scraping?"):
         xpath = ""
         while not xpath:
             xpath = ask("[?] Button XPath (e.g. /html/body/div[2]/div[2]/button):")
@@ -265,6 +268,11 @@ def cmd_execute(args):
     good(f"Scraped {total} item{'' if total == 1 else 's'}")
     scraper.print_results(results, payloads.SCRAPE_OPTIONS)
 
+    # Offer to download the video file(s) found by the video option.
+    videos = results.get("video") or []
+    if videos:
+        offer_video_download(videos)
+
     # Offer to save the results to a file.
     if total == 0:
         return
@@ -280,6 +288,33 @@ def cmd_execute(args):
         good(f"Results saved to {path}")
     except OSError as e:
         error(f"Could not save the file: {e}")
+
+
+def offer_video_download(videos):
+    """Ask whether to download the video(s) found, then save them in the
+    results folder (e.g. results/test_20261219_221500.mp4)."""
+    if len(videos) == 1:
+        if not ask_yes_no("[?] Download the video?", default=True):
+            return
+        chosen = [(None, videos[0])]
+    else:
+        answer = ask(f"[?] Download which video? (1-{len(videos)}, 'all', Enter to skip):").lower()
+        if not answer:
+            return
+        if answer == "all":
+            chosen = list(enumerate(videos, start=1))
+        elif answer.isdigit() and 1 <= int(answer) <= len(videos):
+            chosen = [(int(answer), videos[int(answer) - 1])]
+        else:
+            error("Not a valid choice; skipping the download.")
+            return
+
+    for number, video in chosen:
+        try:
+            path = scraper.download_video(video, selected["name"], number)
+            good(f"Video saved to {path}")
+        except scraper.ScrapeError as e:
+            error(str(e))
 
 
 def cmd_delete_payload(args):

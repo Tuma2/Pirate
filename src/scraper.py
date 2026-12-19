@@ -20,6 +20,9 @@ import csv
 import json
 import os
 import re
+import shutil
+import subprocess
+import sys
 import time
 from datetime import datetime
 from urllib.parse import urljoin, urlparse
@@ -28,7 +31,7 @@ from urllib.robotparser import RobotFileParser
 import requests
 from bs4 import BeautifulSoup
 
-from banner import BLUE, BOLD, CYAN, RESET, YELLOW, good, warning
+from banner import BLUE, BOLD, CYAN, RESET, YELLOW, error, good, info, warning
 
 # Pretend to be a normal web browser. Some sites block requests that
 # don't send a User-Agent, or that send Python's default one.
@@ -93,14 +96,29 @@ def check_robots(url):
     return parser.can_fetch(HEADERS["User-Agent"], url)
 
 
-def fetch_page(url):
-    """Download url and return it as a BeautifulSoup object.
+def make_session():
+    """Create a requests "session": it sends our browser-like User-Agent on
+    every request and remembers cookies between requests, like a browser."""
+    session = requests.Session()
+    session.headers.update(HEADERS)
+    return session
+
+
+def get(session, url, referer=None, stream=False):
+    """Download url with the session and return the response.
+
+    referer tells the site which page we came from. Embedded video players
+    often refuse requests that don't say they came from the parent page.
 
     Any network problem is turned into a ScrapeError with a clear message,
     so the caller can show a red [-] line instead of crashing.
+
+    stream=True starts the download without reading it all into memory
+    (used for big files like videos).
     """
+    extra_headers = {"Referer": referer} if referer else {}
     try:
-        response = requests.get(url, headers=HEADERS, timeout=TIMEOUT)
+        response = session.get(url, headers=extra_headers, timeout=TIMEOUT, stream=stream)
         # raise_for_status() raises an HTTPError for 404, 500 and so on.
         response.raise_for_status()
     except requests.exceptions.Timeout:
@@ -117,7 +135,12 @@ def fetch_page(url):
         raise ScrapeError("That URL is not valid.")
     except requests.RequestException as e:
         raise ScrapeError(f"Request failed: {e}")
+    return response
 
+
+def fetch_page(url):
+    """Download url and return it as a BeautifulSoup object."""
+    response = get(make_session(), url)
     # Give BeautifulSoup the raw bytes: it reads the page's own <meta charset>
     # and decodes accents and curly quotes correctly.
     return BeautifulSoup(response.content, "html.parser")
@@ -127,10 +150,14 @@ def start_browser(show_browser):
     """Start Chrome, or Edge if Chrome isn't available, and return it.
 
     Selenium downloads the matching "driver" program automatically the
-    first time, so all you need is Chrome or Edge installed.
+    first time (and, on Linux, Chrome itself if it's missing), so this
+    also works on a server.
+
+    "Headless" means the browser runs with no window at all, so it needs
+    no screen or desktop: that's how it runs on a server without a GUI.
     """
     # Imported here so Maphinga still runs without Selenium installed,
-    # as long as you don't use a click step.
+    # as long as you don't use a browser feature.
     try:
         from selenium import webdriver
         from selenium.common.exceptions import WebDriverException
@@ -144,8 +171,17 @@ def start_browser(show_browser):
     for name, make_options, make_driver in browsers:
         options = make_options()
         if not show_browser:
-            options.add_argument("--headless=new")   # run without a window
+            options.add_argument("--headless=new")        # run without a window
+            options.add_argument("--window-size=1920,1080")  # act like a normal screen
+        if sys.platform.startswith("linux"):
+            # Needed on most Linux servers and in Docker: Chrome's sandbox
+            # can't start as root, and /dev/shm is often too small.
+            options.add_argument("--no-sandbox")
+            options.add_argument("--disable-dev-shm-usage")
         options.add_argument(f"--user-agent={HEADERS['User-Agent']}")
+        options.add_argument("--mute-audio")
+        # Let videos load without a real person pressing play first.
+        options.add_argument("--autoplay-policy=no-user-gesture-required")
         options.add_argument("--log-level=3")         # keep the terminal quiet
         options.add_experimental_option("excludeSwitches", ["enable-logging"])
         try:
@@ -164,26 +200,14 @@ def countdown(seconds):
     print("\r" + " " * 45 + "\r", end="")  # wipe the countdown line
 
 
-def fetch_page_with_browser(url, click):
-    """Open url in a real browser, wait, click a button, then return the
-    page as a BeautifulSoup object.
-
-    click is the payload's click step, e.g.
-        {"xpath": "/html/body/div[2]/div[2]/button", "wait": 12, "show_browser": False}
-
-    If the button can't be found or clicked we show a warning and still
-    scrape the page as it is, rather than giving up.
-    """
-    from selenium.common.exceptions import (
-        ElementClickInterceptedException,
-        TimeoutException,
-        WebDriverException,
-    )
+def run_in_browser(url, show_browser, task):
+    """Open url in a browser, run task(driver) on it, and return task's
+    result. Takes care of starting/closing the browser and turning browser
+    errors into friendly ScrapeErrors."""
+    from selenium.common.exceptions import TimeoutException, WebDriverException
     from selenium.webdriver.common.by import By
-    from selenium.webdriver.support import expected_conditions as EC
-    from selenium.webdriver.support.ui import WebDriverWait
 
-    driver = start_browser(click.get("show_browser", False))
+    driver = start_browser(show_browser)
     try:
         driver.set_page_load_timeout(BROWSER_PAGE_TIMEOUT)
         driver.get(url)  # waits until the page has loaded
@@ -194,28 +218,7 @@ def fetch_page_with_browser(url, click):
         if driver.find_elements(By.ID, "main-frame-error"):
             raise ScrapeError("Could not connect. Check your internet connection and the URL.")
 
-        # 1. Wait the chosen number of seconds after landing on the page.
-        countdown(click.get("wait", 0))
-
-        # 2. Find the button by its XPath and click it.
-        xpath = click["xpath"]
-        try:
-            button = WebDriverWait(driver, BUTTON_FIND_TIMEOUT).until(
-                EC.element_to_be_clickable((By.XPATH, xpath))
-            )
-            try:
-                button.click()
-            except ElementClickInterceptedException:
-                # Something (like a popup) is covering the button, so we
-                # click it with JavaScript instead, which ignores overlays.
-                driver.execute_script("arguments[0].click();", button)
-            good(f"Clicked the button at {xpath}")
-            # 3. Give the page a moment to react to the click.
-            time.sleep(AFTER_CLICK_WAIT)
-        except TimeoutException:
-            warning(f"No clickable button found at {xpath}. Scraping the page as it is.")
-
-        html = driver.page_source
+        return task(driver)
     except TimeoutException:
         raise ScrapeError(f"The page took longer than {BROWSER_PAGE_TIMEOUT} seconds to load.")
     except WebDriverException as e:
@@ -227,6 +230,92 @@ def fetch_page_with_browser(url, click):
     finally:
         driver.quit()  # always close the browser, even after an error
 
+
+# How many iframes-inside-iframes the browser searches. Video players are
+# often embedded in an iframe, sometimes inside another iframe.
+BROWSER_FRAME_DEPTH = 3
+
+
+def locate_in_frames(driver, by, value, depth=0):
+    """Find the first element matching (by, value) on the page OR inside
+    any of its iframes, nested ones included.
+
+    Why: an XPath copied from Chrome's DevTools counts from the start of
+    the document the element lives in. If that's an embedded player
+    (an iframe), the XPath doesn't exist on the main page at all.
+
+    If found, the element is returned and the driver is left "inside" the
+    iframe that contains it (Selenium can only use an element from inside
+    its own frame). If not found, returns None and the driver is back where
+    it started. Call driver.switch_to.default_content() when finished.
+    """
+    from selenium.common.exceptions import WebDriverException
+    from selenium.webdriver.common.by import By
+
+    matches = driver.find_elements(by, value)
+    if matches:
+        return matches[0]
+    if depth >= BROWSER_FRAME_DEPTH:
+        return None
+    for frame in driver.find_elements(By.TAG_NAME, "iframe")[:MAX_IFRAMES]:
+        try:
+            driver.switch_to.frame(frame)
+        except WebDriverException:
+            continue  # the iframe vanished or can't be entered
+        element = locate_in_frames(driver, by, value, depth + 1)
+        if element is not None:
+            return element
+        driver.switch_to.parent_frame()
+    return None
+
+
+def wait_and_click(driver, xpath, wait):
+    """Wait `wait` seconds, then click the element at xpath (on the page or
+    inside an iframe).
+
+    Returns True if clicked. If the button isn't there we warn and return
+    False, so the caller can carry on with the page as it is.
+    """
+    from selenium.common.exceptions import WebDriverException
+    from selenium.webdriver.common.by import By
+
+    countdown(wait)
+    button = None
+    deadline = time.time() + BUTTON_FIND_TIMEOUT
+    while time.time() < deadline:
+        driver.switch_to.default_content()
+        button = locate_in_frames(driver, By.XPATH, xpath)
+        if button is not None:
+            break
+        time.sleep(0.5)
+    if button is None:
+        driver.switch_to.default_content()
+        warning(f"No button found at {xpath} (page or iframes). Carrying on with the page as it is.")
+        return False
+    try:
+        button.click()
+    except WebDriverException:
+        # Something (like a popup) is covering the button, or it isn't
+        # "visible" yet: click it with JavaScript, which ignores that.
+        driver.execute_script("arguments[0].click();", button)
+    driver.switch_to.default_content()
+    good(f"Clicked the button at {xpath}")
+    time.sleep(AFTER_CLICK_WAIT)  # give the page a moment to react
+    return True
+
+
+def fetch_page_with_browser(url, click):
+    """Open url in a real browser, wait, click a button, then return the
+    page as a BeautifulSoup object.
+
+    click is the payload's click step, e.g.
+        {"xpath": "/html/body/div[2]/div[2]/button", "wait": 12, "show_browser": False}
+    """
+    def task(driver):
+        wait_and_click(driver, click["xpath"], click.get("wait", 0))
+        return driver.page_source
+
+    html = run_in_browser(url, click.get("show_browser", False), task)
     return BeautifulSoup(html, "html.parser")
 
 
@@ -304,6 +393,357 @@ def scrape_css(soup, base_url, selector):
     return items
 
 
+# ---------- video: find a video's URL without a browser ----------
+
+# Matches full video URLs written anywhere in a page, e.g. inside a video
+# player's settings: https://cdn.example.com/files/movie.mp4?token=abc
+MEDIA_URL_RE = re.compile(
+    r"https?://[^\s\"'<>()\\]+?\.(?:mp4|m3u8|webm|mkv|mpd)(?:\?[^\s\"'<>\\]*)?",
+    re.IGNORECASE,
+)
+
+# ---- The video option's fixed settings (edit these to change them) ----
+VIDEO_WAIT = 12                                            # seconds after landing
+VIDEO_BUTTON_XPATH = "/html/body/div[2]/div[2]/button"     # button to click
+VIDEO_XPATH = "/html/body/div[1]/div[2]/div/div/div[1]/div/video"  # the video
+VIDEO_FIND_TIMEOUT = 15  # seconds to wait for the video element to appear
+VIDEO_SRC_TIMEOUT = 10   # seconds to wait for the video to get its address
+
+# JavaScript run inside the browser to read a video's address, like the
+# browser itself sees it (currentSrc is the file actually being played).
+VIDEO_SRC_JS = """
+const el = arguments[0];
+return el.currentSrc || el.src ||
+       (el.querySelector('source') && el.querySelector('source').src) || '';
+"""
+
+# JavaScript that lists every video on the current page, plus every file
+# the page has downloaded so far (to spot .m3u8/.mp4 streams).
+COLLECT_MEDIA_JS = """
+const videos = [];
+document.querySelectorAll('video').forEach(v => {
+    videos.push(v.currentSrc || v.src || '');
+    v.querySelectorAll('source').forEach(s => videos.push(s.src));
+});
+const files = performance.getEntriesByType('resource').map(e => e.name);
+return {videos: videos.filter(Boolean), files: files};
+"""
+
+MAX_IFRAMES = 5      # how many iframes to look inside on each page
+MAX_IFRAME_DEPTH = 2  # how many iframes-inside-iframes to follow
+
+
+def resolve_xpath(soup, xpath):
+    """Find the element at a simple absolute XPath, like the ones Chrome's
+    "Copy full XPath" gives: /html/body/div[1]/div[2]/video
+
+    Each step "tag[n]" means "the n-th child with that tag name" (counting
+    from 1), and "tag" alone means the first one. Returns the element, or
+    None if any step doesn't exist in the HTML.
+    """
+    element = soup
+    for step in xpath.strip().strip("/").split("/"):
+        match = re.fullmatch(r"([a-zA-Z][\w-]*)(?:\[(\d+)\])?", step)
+        if not match:
+            return None  # not a simple step (e.g. uses @id) - can't follow it
+        tag, number = match.group(1).lower(), int(match.group(2) or 1)
+        children = element.find_all(tag, recursive=False)
+        if number > len(children):
+            return None
+        element = children[number - 1]
+    return element
+
+
+def media_url(element):
+    """Get the address a media element points to, like a browser's
+    video.currentSrc: its src, then data-src, then its first <source>."""
+    src = element.get("src") or element.get("data-src")
+    if not src:
+        source = element.find("source", src=True)
+        src = source["src"] if source else ""
+    return src.strip()
+
+
+def human_size(num_bytes):
+    """Turn a number of bytes into something readable, e.g. 245.3 MB."""
+    for unit in ("B", "KB", "MB", "GB"):
+        if num_bytes < 1024 or unit == "GB":
+            return f"{num_bytes:.0f} {unit}" if unit == "B" else f"{num_bytes:.1f} {unit}"
+        num_bytes /= 1024
+
+
+def describe_video(session, video_url, referer):
+    """Ask the server what the video is (type and size) without downloading
+    it, and return a short description for the results."""
+    details = []
+    headers = {"Referer": referer}
+    try:
+        # HEAD asks for just the headers, not the file itself.
+        response = session.head(video_url, headers=headers, timeout=TIMEOUT,
+                                allow_redirects=True)
+        if response.status_code >= 400:
+            # Some servers don't allow HEAD, so ask for only the first byte.
+            response = session.get(video_url, headers={**headers, "Range": "bytes=0-0"},
+                                   timeout=TIMEOUT, stream=True)
+            response.close()
+        if response.status_code >= 400:
+            details.append(f"server answered {response.status_code}")
+        else:
+            content_type = response.headers.get("Content-Type", "").split(";")[0]
+            if content_type:
+                details.append(content_type)
+            # "Content-Range: bytes 0-0/12345" holds the full size of a
+            # 1-byte request; otherwise Content-Length is the size.
+            total = response.headers.get("Content-Range", "").rpartition("/")[2]
+            size = total if total.isdigit() else response.headers.get("Content-Length", "")
+            if size.isdigit() and int(size) > 1:
+                details.append(human_size(int(size)))
+    except requests.RequestException:
+        details.append("couldn't check type/size")
+    details.append(f"found on {referer}")
+    return " · ".join(details)
+
+
+def find_videos(url, xpath=None):
+    """Find video URLs on a page, using only requests + BeautifulSoup.
+
+    Looks in this order:
+      1. the element at xpath (following it if it's an <iframe>)
+      2. any <video> / <source> tags on the page
+      3. video URLs written inside the page's scripts (player settings)
+      4. the same inside iframes (embedded players), up to 2 levels deep
+
+    Without a browser, JavaScript never runs: a video that the page's
+    JavaScript creates or fetches later can't be found this way.
+
+    Returns a list of result items: {"type": "video", "text": ..., "url": ...}
+    """
+    session = make_session()
+    found = {}  # video URL -> the page it was found on (used as Referer)
+    skipped_blob = False
+
+    def add(src, page_url):
+        """Remember one video URL (made absolute), ignoring duplicates."""
+        nonlocal skipped_blob
+        if src.startswith("blob:"):
+            # blob: URLs only exist inside the browser that made them.
+            skipped_blob = True
+            return
+        full = urljoin(page_url, src)
+        if full.startswith(("http://", "https://")) and full not in found:
+            found[full] = page_url
+
+    def search_page(page_url, soup, html, depth):
+        """Steps 2-4 on one page."""
+        before = len(found)
+        # 2. <video> and <source> tags.
+        for tag in soup.find_all(["video", "source"]):
+            src = media_url(tag)
+            if src:
+                add(src, page_url)
+        # 3. URLs inside scripts. JSON often writes "/" as "\/", so undo that.
+        for match in MEDIA_URL_RE.findall(html.replace("\\/", "/")):
+            add(match, page_url)
+        # 4. If this page had nothing, look inside its iframes.
+        if len(found) == before and depth < MAX_IFRAME_DEPTH:
+            for iframe in soup.find_all("iframe")[:MAX_IFRAMES]:
+                src = media_url(iframe)
+                if src:
+                    open_page(urljoin(page_url, src), page_url, depth + 1)
+
+    def open_page(page_url, referer, depth):
+        """Download an iframe's page (saying which page it's embedded in)
+        and search it. A broken iframe is skipped, not fatal."""
+        if not page_url.startswith(("http://", "https://")):
+            return
+        try:
+            response = get(session, page_url, referer=referer)
+        except ScrapeError as e:
+            warning(f"Skipped iframe {page_url}: {e}")
+            return
+        soup = BeautifulSoup(response.content, "html.parser")
+        search_page(page_url, soup, response.text, depth)
+
+    # Download the main page. Errors here stop the whole run.
+    response = get(session, url)
+    soup = BeautifulSoup(response.content, "html.parser")
+
+    # 1. The element at the XPath, if one was given.
+    if xpath:
+        element = resolve_xpath(soup, xpath)
+        if element is None:
+            warning("XPath not found in the page's HTML (it may be built by JavaScript); "
+                    "searching the page instead.")
+        else:
+            src = media_url(element)
+            if element.name == "iframe" and src:
+                open_page(urljoin(url, src), url, 1)
+            elif src:
+                add(src, url)
+            else:
+                warning(f"The <{element.name}> at that XPath has no video address in the HTML; "
+                        "searching the page instead.")
+
+    # Steps 2-4, if the XPath didn't give us anything.
+    if not found:
+        search_page(url, soup, response.text, 0)
+
+    if skipped_blob:
+        warning("Skipped a blob: video URL: those only work inside the browser that made them.")
+    if not found:
+        error("No video URL found on the page.")
+
+    return video_items(session, found)
+
+
+# The session (user agent + cookies) used to find the last videos. The
+# download reuses it, because video links often only work for the same
+# "visitor" that found them.
+LAST_VIDEO_SESSION = None
+
+
+def video_items(session, found):
+    """Turn {video URL: page it was found on} into result items, and keep
+    the session so download_video can act like the same visitor."""
+    global LAST_VIDEO_SESSION
+    LAST_VIDEO_SESSION = session
+    return [
+        {
+            "type": "video",
+            "text": describe_video(session, video, page),
+            "url": video,
+            "referer": page,  # send this as Referer when downloading
+        }
+        for video, page in found.items()
+    ]
+
+
+def grab_video(url):
+    """The video option: open url in a headless browser, wait VIDEO_WAIT
+    seconds, click VIDEO_BUTTON_XPATH, then read the video at VIDEO_XPATH.
+
+    If the video isn't at that XPath, it looks at every <video> on the
+    page and inside its iframes, and at the files the page downloaded
+    (players that stream .m3u8 show up there). If the browser finds
+    nothing, it falls back to the no-browser search (find_videos).
+
+    Returns a list of result items: {"type": "video", "text": ..., "url": ...}
+    """
+    from selenium.webdriver.common.by import By
+
+    found = {}  # video URL -> page it was found on (used as Referer)
+    browser_info = {}
+    skipped_blob = False
+
+    def add(src, page_url):
+        nonlocal skipped_blob
+        if src.startswith("blob:"):
+            # A blob: address only exists inside this browser (the player
+            # builds the video from a stream). The stream's real address
+            # usually shows up in the downloaded files instead.
+            skipped_blob = True
+            return
+        full = urljoin(page_url, src)
+        if full.startswith(("http://", "https://")) and full not in found:
+            found[full] = page_url
+
+    def collect_here(driver, page_url):
+        """Add the videos and streamed media files of the current page."""
+        media = driver.execute_script(COLLECT_MEDIA_JS)
+        for src in media["videos"]:
+            add(src, page_url)
+        for file_url in media["files"]:
+            if MEDIA_URL_RE.fullmatch(file_url):
+                add(file_url, page_url)
+
+    def collect_all(driver, page_url, depth):
+        """collect_here on this page, then on each iframe inside it."""
+        from selenium.common.exceptions import WebDriverException
+        collect_here(driver, page_url)
+        if depth >= BROWSER_FRAME_DEPTH:
+            return
+        for frame in driver.find_elements(By.TAG_NAME, "iframe")[:MAX_IFRAMES]:
+            frame_url = urljoin(page_url, frame.get_attribute("src") or "")
+            try:
+                driver.switch_to.frame(frame)
+            except WebDriverException:
+                continue
+            collect_all(driver, frame_url, depth + 1)
+            driver.switch_to.parent_frame()
+
+    def task(driver):
+        wait_and_click(driver, VIDEO_BUTTON_XPATH, VIDEO_WAIT)
+
+        # 1. The video: at the fixed XPath, else a video.js player
+        #    (class "vjs-tech"), else any <video>. Each is looked for on the
+        #    page and inside iframes. Keep trying for VIDEO_FIND_TIMEOUT
+        #    seconds, because players often add the video a bit later.
+        lookups = [
+            (By.XPATH, VIDEO_XPATH),
+            (By.CSS_SELECTOR, "video.vjs-tech"),
+            (By.TAG_NAME, "video"),
+        ]
+        deadline = time.time() + VIDEO_FIND_TIMEOUT
+        video = None
+        while video is None and time.time() < deadline:
+            for by, value in lookups:
+                driver.switch_to.default_content()
+                video = locate_in_frames(driver, by, value)
+                if video is not None:
+                    break
+            if video is None:
+                time.sleep(0.5)
+
+        if video is None:
+            warning(f"No <video> found at {VIDEO_XPATH} or anywhere on the page.")
+        else:
+            if value != VIDEO_XPATH:
+                warning(f"No video at {VIDEO_XPATH}; using the <video> found by '{value}'.")
+            # The page the video lives in (the iframe, if it's in one) is
+            # the Referer its server expects.
+            frame_url = driver.execute_script("return location.href")
+            # A video often gets its address a moment after it appears.
+            src = ""
+            src_deadline = time.time() + VIDEO_SRC_TIMEOUT
+            while not src and time.time() < src_deadline:
+                src = driver.execute_script(VIDEO_SRC_JS, video)
+                if not src:
+                    time.sleep(0.5)
+            if src:
+                add(src, frame_url)
+                # Cookies of the player's own site, for checking the video.
+                browser_info["frame_cookies"] = driver.get_cookies()
+            else:
+                warning("The <video> has no address yet.")
+        driver.switch_to.default_content()
+
+        # 2. Still nothing: streamed .mp4/.m3u8 files the page downloaded,
+        #    on the page and in its iframes.
+        if not found:
+            collect_all(driver, driver.current_url, 0)
+
+        # Keep what's needed to check the video's type and size afterwards
+        # with requests: the same cookies and user agent as the browser.
+        browser_info["cookies"] = driver.get_cookies()
+        browser_info["user_agent"] = driver.execute_script("return navigator.userAgent")
+
+    run_in_browser(url, False, task)
+
+    if skipped_blob and not found:
+        warning("The player uses a blob: address, which only works inside the browser.")
+    if not found:
+        info("Nothing found in the browser; trying the page's HTML instead.")
+        return find_videos(url, VIDEO_XPATH)
+
+    # Check each video's type and size with requests, acting like the
+    # browser did (same user agent and cookies).
+    session = make_session()
+    session.headers["User-Agent"] = browser_info.get("user_agent") or HEADERS["User-Agent"]
+    for cookie in browser_info.get("cookies", []) + browser_info.get("frame_cookies", []):
+        session.cookies.set(cookie["name"], cookie["value"], domain=cookie.get("domain"))
+    return video_items(session, found)
+
+
 # Map each option name to the function that handles it.
 SCRAPERS = {
     "title": scrape_title,
@@ -322,15 +762,23 @@ def run_payload(payload):
     CSS selector is invalid.
     """
     url = payload["url"]
-    # Payloads with a click step need a real browser; the rest use requests.
-    if payload.get("click"):
-        soup = fetch_page_with_browser(url, payload["click"])
-    else:
-        soup = fetch_page(url)
-
     results = {}
+
+    # The video option downloads pages itself (see find_videos), so we
+    # only fetch the page here if another option needs it.
+    page_options = [o for o in payload["options"] if o != "video"]
+    soup = None
+    if page_options:
+        # Payloads with a click step need a real browser; the rest use requests.
+        if payload.get("click"):
+            soup = fetch_page_with_browser(url, payload["click"])
+        else:
+            soup = fetch_page(url)
+
     for option in payload["options"]:
-        if option == "css":
+        if option == "video":
+            results["video"] = grab_video(url)
+        elif option == "css":
             try:
                 results["css"] = scrape_css(soup, url, payload["selector"])
             except Exception as e:  # soupsieve raises its own error type
@@ -380,6 +828,110 @@ def print_results(results, labels):
     print()
 
 
+# ---------- downloading a video file ----------
+
+# File extension to use for each kind of video the server says it sends.
+VIDEO_EXTENSIONS = {
+    "video/mp4": ".mp4",
+    "video/webm": ".webm",
+    "video/ogg": ".ogv",
+    "video/x-matroska": ".mkv",
+    "video/quicktime": ".mov",
+}
+# Content types that mean "HLS stream" (a playlist of small pieces).
+HLS_TYPES = ("application/vnd.apple.mpegurl", "application/x-mpegurl", "audio/mpegurl")
+
+
+def safe_filename(name):
+    """Keep only safe characters for a filename (no spaces, slashes, etc.)."""
+    return re.sub(r"[^A-Za-z0-9_-]+", "_", name).strip("_") or "payload"
+
+
+def download_video(item, payload_name, number=None):
+    """Download one video result into the results folder.
+
+    item is a result from the video option. number is added to the
+    filename when a payload found several videos. Returns the saved path.
+    Raises ScrapeError if the download fails.
+    """
+    session = LAST_VIDEO_SESSION or make_session()
+    url, referer = item["url"], item.get("referer")
+    os.makedirs(RESULTS_DIR, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    base = os.path.join(RESULTS_DIR, f"{safe_filename(payload_name)}_{stamp}")
+    if number is not None:
+        base += f"_{number}"
+
+    # HLS streams (.m3u8) are playlists of many small pieces, not one file.
+    if urlparse(url).path.lower().endswith(".m3u8"):
+        return download_hls(url, referer, session, base + ".mp4")
+
+    response = get(session, url, referer=referer, stream=True)
+    content_type = response.headers.get("Content-Type", "").split(";")[0].strip().lower()
+    if content_type in HLS_TYPES:
+        response.close()
+        return download_hls(url, referer, session, base + ".mp4")
+    if content_type.startswith("text/"):
+        response.close()
+        raise ScrapeError("The server sent a web page instead of a video. "
+                          "The link has probably expired: run the payload again.")
+
+    # Pick the file extension from the type, else from the URL, else .mp4.
+    extension = VIDEO_EXTENSIONS.get(content_type)
+    if not extension:
+        url_ext = os.path.splitext(urlparse(url).path)[1].lower()
+        extension = url_ext if url_ext in VIDEO_EXTENSIONS.values() else ".mp4"
+    path = base + extension
+
+    total = int(response.headers.get("Content-Length", 0) or 0)
+    done = 0
+    try:
+        with open(path, "wb") as f:
+            # Save the video 1 MB at a time instead of loading it all into memory.
+            for chunk in response.iter_content(chunk_size=1024 * 1024):
+                f.write(chunk)
+                done += len(chunk)
+                if total:
+                    progress = f"{human_size(done)} / {human_size(total)} ({done * 100 // total}%)"
+                else:
+                    progress = human_size(done)
+                print(f"\r{BLUE}[*]{RESET} Downloading {progress}   ", end="", flush=True)
+        print()
+    except (requests.RequestException, OSError, KeyboardInterrupt) as e:
+        print()
+        response.close()
+        # Don't leave a half-downloaded file behind.
+        if os.path.exists(path):
+            os.remove(path)
+        if isinstance(e, KeyboardInterrupt):
+            raise  # let main.py show "Cancelled."
+        raise ScrapeError(f"Download failed: {e}")
+    return path
+
+
+def download_hls(url, referer, session, path):
+    """Save an HLS stream (.m3u8) as one .mp4 using ffmpeg, a free program
+    that joins the stream's pieces together. It must be installed."""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise ScrapeError("This video is an HLS stream (.m3u8). Install ffmpeg "
+                          "(https://ffmpeg.org) to save it as .mp4.")
+    headers = f"Referer: {referer}\r\n" if referer else ""
+    command = [
+        ffmpeg, "-hide_banner", "-loglevel", "error", "-stats",
+        "-user_agent", session.headers.get("User-Agent", HEADERS["User-Agent"]),
+    ]
+    if headers:
+        command += ["-headers", headers]
+    command += ["-i", url, "-c", "copy", path]  # -c copy: no re-encoding
+    info("Downloading the stream with ffmpeg...")
+    if subprocess.run(command).returncode != 0:
+        if os.path.exists(path):
+            os.remove(path)
+        raise ScrapeError("ffmpeg could not download the stream.")
+    return path
+
+
 def save_results(results, payload_name, file_format):
     """Save results to results/<payload>_<date-time>.<json|csv>.
 
@@ -398,7 +950,8 @@ def save_results(results, payload_name, file_format):
     else:
         # CSV: one row per item. "utf-8-sig" makes Excel read accents properly.
         with open(path, "w", newline="", encoding="utf-8-sig") as f:
-            writer = csv.DictWriter(f, fieldnames=["type", "text", "url"])
+            # extrasaction="ignore" skips extra fields like a video's referer.
+            writer = csv.DictWriter(f, fieldnames=["type", "text", "url"], extrasaction="ignore")
             writer.writeheader()
             for items in results.values():
                 writer.writerows(items)

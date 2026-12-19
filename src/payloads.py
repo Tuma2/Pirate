@@ -38,6 +38,7 @@ SCRAPE_OPTIONS = {
     "images": "All images",
     "text": "All text",
     "css": "Custom CSS selector",
+    "video": "Video (click button, grab video)",
 }
 
 
@@ -129,6 +130,8 @@ def describe_options(payload):
     for option in payload.get("options", []):
         if option == "css":
             parts.append(f"CSS: {payload.get('selector')}")
+        elif option == "video":
+            parts.append("Video")
         else:
             parts.append(SCRAPE_OPTIONS.get(option, option))
     click = payload.get("click")

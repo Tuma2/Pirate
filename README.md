@@ -73,6 +73,54 @@ if Chrome isn't installed) using Selenium, so you need one of those
 installed. If the button isn't found, Maphinga warns you and scrapes the
 page as it is.
 
+### Getting a video URL
+
+Choose scrape option **7) Video** when creating a payload: it only asks for
+the URL and a name. When you execute it, Maphinga:
+
+1. opens the page in a headless Chrome (no window, so it also works on a
+   server without a GUI),
+2. waits **12 seconds**,
+3. clicks the button at `/html/body/div[2]/div[2]/button`,
+4. reads the video at `/html/body/div[1]/div[2]/div/div/div[1]/div/video`.
+
+If the video isn't at that XPath it checks every `<video>` on the page and in
+its iframes, plus any `.mp4`/`.m3u8` files the player downloaded. If the
+browser finds nothing, it tries the page's HTML without a browser.
+
+The wait and both XPaths are set at the top of the video section in
+`src/scraper.py` (`VIDEO_WAIT`, `VIDEO_BUTTON_XPATH`, `VIDEO_XPATH`).
+
+Each video found is listed with its type and size, e.g.
+
+```
+1. video/mp4 · 770.0 KB · found on https://example.com/watch/1
+   https://cdn.example.com/videos/1.mp4
+```
+
+"found on" is the page the video came from; some servers only serve the video
+to requests that send that page as the `Referer` header.
+
+After the results, Maphinga asks **Download the video?** (Enter = yes) and
+saves it as `results/<payload>_<date>.mp4`, using the same Referer, cookies and
+user agent as the browser. Video links often expire after a few minutes, so
+download straight away rather than saving the URL for later. HLS streams
+(`.m3u8`) need [ffmpeg](https://ffmpeg.org) installed to be saved as `.mp4`.
+
+#### Running on a server (no GUI)
+
+Chrome runs headless, so no screen is needed, but Chrome itself must be able
+to run. On Debian/Ubuntu:
+
+```bash
+sudo apt install -y chromium      # or Google Chrome
+pip install -r requirements.txt
+```
+
+Selenium downloads the matching driver automatically (and Chrome itself if
+none is installed). On Linux Maphinga adds `--no-sandbox` and
+`--disable-dev-shm-usage` so Chrome starts as root and inside Docker.
+
 ### Typed commands (optional)
 
 If you prefer Metasploit-style commands, they work too:
