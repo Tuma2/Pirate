@@ -295,57 +295,127 @@ def locate_in_frames(driver, by, value, depth=0):
     return None
 
 
-def wait_and_click(driver, xpath, wait):
-    """Wait `wait` seconds, then click the element at xpath (on the page or
-    inside an iframe).
+def element_xpath(xpath):
+    """Turn an XPath that ends on an attribute into one that ends on the
+    element, e.g.  .../td[2]/a/@href  ->  .../td[2]/a
 
-    Returns True if clicked. If the button isn't there we warn and return
+    Selenium can only find elements. An XPath ending in /@href points at
+    the href *attribute*, and Chrome rejects it with "invalid selector".
+    """
+    return re.sub(r"/@[\w:.-]+\s*$", "", xpath.strip())
+
+
+def wait_for_page(driver, timeout=BROWSER_PAGE_TIMEOUT):
+    """Wait until the current page has finished loading."""
+    from selenium.common.exceptions import TimeoutException
+    from selenium.webdriver.support.ui import WebDriverWait
+    try:
+        WebDriverWait(driver, timeout).until(
+            lambda d: d.execute_script("return document.readyState") == "complete")
+    except TimeoutException:
+        warning("The page after the click is still loading; using it as it is.")
+
+
+def wait_and_click(driver, xpath, wait, follow_href=False):
+    """Wait `wait` seconds, then click the element at xpath (on the page or
+    inside an iframe). Works for buttons and for links (<a href>).
+
+    An XPath ending in /@href (as Chrome's "Copy XPath" gives when the
+    attribute is selected) is accepted: the link element is used instead.
+
+    follow_href=True opens the link's address directly instead of clicking.
+    Use it when the click opens a popup, a new tab, or only changes an
+    iframe - opening the href always lands the whole browser on the page.
+
+    After a click that opens a new tab, the browser switches to that tab,
+    so the page that's read afterwards is the one the link opened.
+
+    Returns True if clicked. If the element isn't there we warn and return
     False, so the caller can carry on with the page as it is.
     """
-    from selenium.common.exceptions import WebDriverException
+    from selenium.common.exceptions import (InvalidSelectorException,
+                                            TimeoutException, WebDriverException)
     from selenium.webdriver.common.by import By
+    from selenium.webdriver.support.ui import WebDriverWait
 
+    xpath = element_xpath(xpath)
     countdown(wait)
 
-    # Keep looking for the button for up to BUTTON_FIND_TIMEOUT seconds,
+    # Keep looking for the element for up to BUTTON_FIND_TIMEOUT seconds,
     # in case the page adds it a little late.
     button = None
     deadline = time.time() + BUTTON_FIND_TIMEOUT
     while time.time() < deadline:
         driver.switch_to.default_content()
-        button = locate_in_frames(driver, By.XPATH, xpath)
+        try:
+            button = locate_in_frames(driver, By.XPATH, xpath)
+        except InvalidSelectorException:
+            driver.switch_to.default_content()
+            raise ScrapeError(f"'{xpath}' is not a valid XPath for an element.")
         if button is not None:
             break
         time.sleep(0.5)
     if button is None:
         driver.switch_to.default_content()
-        warning(f"No button found at {xpath} (page or iframes). Carrying on with the page as it is.")
+        warning(f"Nothing found at {xpath} (page or iframes). Carrying on with the page as it is.")
         return False
+
+    # The browser's .href is already a full address, even if the HTML has
+    # a relative one like "view.php?id=7".
+    href = button.get_attribute("href") or ""
+    if follow_href and href.lower().startswith(("http://", "https://")):
+        driver.switch_to.default_content()
+        driver.get(href)  # waits for the page to load
+        good(f"Opened the link at {xpath}: {href}")
+        return True
+    if follow_href:
+        warning("That element has no usable href; clicking it instead.")
+
+    old_tabs = set(driver.window_handles)
+    old_url = driver.current_url
     try:
         button.click()
     except WebDriverException:
-        # Something (like a popup) is covering the button, or it isn't
+        # Something (like a popup) is covering the element, or it isn't
         # "visible" yet: click it with JavaScript, which ignores that.
         driver.execute_script("arguments[0].click();", button)
     driver.switch_to.default_content()  # back to the main page
-    good(f"Clicked the button at {xpath}")
-    time.sleep(AFTER_CLICK_WAIT)  # give the page a moment to react
+    good(f"Clicked the element at {xpath}")
+
+    # Wait (up to AFTER_CLICK_WAIT seconds) for the click to do something:
+    # open a new tab or move to a new address.
+    try:
+        WebDriverWait(driver, AFTER_CLICK_WAIT).until(
+            lambda d: len(d.window_handles) > len(old_tabs) or d.current_url != old_url)
+    except TimeoutException:
+        pass  # same page (e.g. a button that only changes the page): fine
+    new_tabs = [tab for tab in driver.window_handles if tab not in old_tabs]
+    if new_tabs:
+        driver.switch_to.window(new_tabs[-1])
+        info("The click opened a new tab; reading that tab.")
+    wait_for_page(driver)
     return True
 
 
 def fetch_page_with_browser(url, click):
-    """Open url in a real browser, wait, click a button, then return the
-    page as a BeautifulSoup object.
+    """Open url in a real browser, wait, click a button or link, then
+    return (page as a BeautifulSoup object, address of that page).
+
+    The address matters: if the click moved to another page, relative
+    links on it must be completed with the new address, not the old one.
 
     click is the payload's click step, e.g.
         {"xpath": "/html/body/div[2]/div[2]/button", "wait": 12, "show_browser": False}
+        {"xpath": '//*[@id="content"]/.../td[2]/a/@href', "wait": 0, "follow_href": True}
     """
     def task(driver):
-        wait_and_click(driver, click["xpath"], click.get("wait", 0))
-        return driver.page_source  # the HTML as it is after the click
+        wait_and_click(driver, click["xpath"], click.get("wait", 0),
+                       follow_href=click.get("follow_href", False))
+        # The HTML and address as they are after the click.
+        return driver.page_source, driver.current_url
 
-    html = run_in_browser(url, click.get("show_browser", False), task)
-    return BeautifulSoup(html, "html.parser")
+    html, final_url = run_in_browser(url, click.get("show_browser", False), task)
+    return BeautifulSoup(html, "html.parser"), final_url
 
 
 def clean(text):
@@ -793,6 +863,34 @@ def grab_video(url):
     return video_items(session, found)
 
 
+# The "next episode" link on a video page. After a video from a page is
+# downloaded, Maphinga clicks this link and downloads the video on the
+# page it leads to, and so on. Set it to None to turn this off.
+NEXT_EPISODE_XPATH = ('//*[@id="content"]/table/tbody/tr/td[1]/table/tbody/tr/td'
+                      '/table[2]/tbody/tr[2]/td[2]/a/@href')
+
+
+def next_episode_url(url):
+    """Open url in a headless browser, click the next-episode link and
+    return the address of the page it leads to.
+
+    Returns None if there's no such link (e.g. the last episode), or if
+    clicking it doesn't lead to a different page.
+    """
+    if not NEXT_EPISODE_XPATH:
+        return None
+
+    def task(driver):
+        if not wait_and_click(driver, NEXT_EPISODE_XPATH, 0):
+            return None
+        return driver.current_url  # where the click took us
+
+    new_url = run_in_browser(url, False, task)
+    if not new_url or new_url.rstrip("/") == url.rstrip("/"):
+        return None
+    return new_url
+
+
 # ====================================================================
 # 5. Running a payload
 # ====================================================================
@@ -821,10 +919,11 @@ def run_payload(payload):
     # only fetch the page here if another option needs it.
     page_options = [o for o in payload["options"] if o != "video"]
     soup = None
+    page_url = url  # the address relative links are completed with
     if page_options:
         # Payloads with a click step need a real browser; the rest use requests.
         if payload.get("click"):
-            soup = fetch_page_with_browser(url, payload["click"])
+            soup, page_url = fetch_page_with_browser(url, payload["click"])
         else:
             soup = fetch_page(url)
 
@@ -834,13 +933,13 @@ def run_payload(payload):
             results["video"] = grab_video(url)
         elif option == "css":
             try:
-                results["css"] = scrape_css(soup, url, payload["selector"])
+                results["css"] = scrape_css(soup, page_url, payload["selector"])
             except Exception as e:  # soupsieve raises its own error type
                 # Keep only the first line of the error; the rest is a diagram.
                 reason = str(e).splitlines()[0]
                 raise ScrapeError(f"Invalid CSS selector '{payload['selector']}': {reason}")
         elif option in SCRAPERS:
-            results[option] = SCRAPERS[option](soup, url)
+            results[option] = SCRAPERS[option](soup, page_url)
     return results
 
 
@@ -1122,4 +1221,4 @@ def save_results(results, payload_name, file_format):
             writer.writeheader()
             for items in results.values():
                 writer.writerows(items)
-    return path
+    return path4

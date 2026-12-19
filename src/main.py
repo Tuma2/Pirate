@@ -324,9 +324,16 @@ def cmd_execute(args):
     # the run needs no more answers, so you can leave it to work.
     is_video = "video" in selected["options"]
     download = is_video and ask_yes_no("[?] Download the video(s) this run finds?", default=True)
+    limit = ask_episode_limit() if download and scraper.NEXT_EPISODE_XPATH else 1
 
     # 3. Run the payload (this is where the scraping happens).
     started = time.time()  # for the "Time" line of the summary
+
+    # Video payloads: download, click "next episode", repeat.
+    if is_video:
+        run_episodes(download, limit, started)
+        return
+
     info(f"Connecting to {url}...")
     try:
         results = scraper.run_payload(selected)
@@ -339,15 +346,7 @@ def cmd_execute(args):
     good(f"Scraped {total} item{'' if total == 1 else 's'}")
     scraper.print_results(results, payloads.SCRAPE_OPTIONS)
 
-    # 5. Video payloads: download the video, then show a short summary.
-    # (No "save results?" question: the video file is the result.)
-    if is_video:
-        videos = results.get("video") or []
-        saved = download_videos(videos) if download and videos else []
-        print_summary(selected, len(videos), saved, time.time() - started)
-        return
-
-    # 5. Other payloads: offer to save the results to a file.
+    # 5. Offer to save the results to a file.
     if total == 0:
         return
     while True:
@@ -362,6 +361,88 @@ def cmd_execute(args):
         good(f"Results saved to {path}")
     except OSError as e:
         error(f"Could not save the file: {e}")
+
+
+def ask_episode_limit():
+    """Ask how many episodes to download at most. 0 means no limit."""
+    while True:
+        answer = ask("[?] How many episodes at most? (Enter = until the last one):")
+        if not answer:
+            return 0
+        if answer.isdigit() and int(answer) > 0:
+            return int(answer)
+        error("Please enter a whole number like 5, or press Enter.")
+
+
+def run_episodes(download, limit, started):
+    """Run the selected video payload, then keep going episode by episode.
+
+    For each page: find the video, download it, and once it's saved
+    (download_videos added a path to saved), click the next-episode link
+    (scraper.NEXT_EPISODE_XPATH) and do the same on the page it opens.
+
+    Stops when there's no next link, a download fails, the limit is
+    reached (0 = no limit), or you press Ctrl+C. The summary covers all
+    episodes.
+    """
+    page_url = selected["url"]
+    visited = set()  # pages already done, so a link back can't loop forever
+    found, saved = 0, []
+    episode = 0
+    try:
+        while True:
+            episode += 1
+            visited.add(page_url)
+            if episode > 1:
+                print()
+                info(f"{BOLD}Episode {episode}{RESET}")
+            info(f"Connecting to {page_url}...")
+            try:
+                # Same payload, but on this episode's page.
+                results = scraper.run_payload({**selected, "url": page_url})
+            except scraper.ScrapeError as e:
+                error(str(e))
+                break
+
+            total = scraper.count_items(results)
+            good(f"Scraped {total} item{'' if total == 1 else 's'}")
+            scraper.print_results(results, payloads.SCRAPE_OPTIONS)
+
+            videos = results.get("video") or []
+            found += len(videos)
+            if not (download and videos):
+                break
+            new = download_videos(videos)
+            saved += new
+
+            # Only move on once this episode's video was really saved.
+            if not new:
+                warning("Nothing was saved from this page, so stopping here.")
+                break
+            if limit and episode >= limit:
+                info(f"Reached the limit of {limit} episode{'' if limit == 1 else 's'}.")
+                break
+
+            info("Clicking the next-episode link...")
+            try:
+                next_url = scraper.next_episode_url(page_url)
+            except scraper.ScrapeError as e:
+                error(str(e))
+                break
+            if not next_url:
+                info("No next-episode link: that was the last one.")
+                break
+            if next_url in visited:
+                warning(f"The next link goes back to a page already done ({next_url}); stopping.")
+                break
+            good(f"Next episode: {next_url}")
+            page_url = next_url
+    except KeyboardInterrupt:
+        # Ctrl+C stops the run but still shows what was downloaded so far.
+        print()
+        info("Stopped.")
+
+    print_summary(selected, found, saved, time.time() - started)
 
 
 def download_videos(videos):
