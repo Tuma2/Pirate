@@ -1,19 +1,25 @@
 """
 scraper.py - Downloads web pages and pulls data out of them.
 
-Uses two libraries:
-  - requests:       downloads the page (like a browser would)
+Uses three libraries:
+  - requests:       downloads pages and files (like a browser would)
   - BeautifulSoup:  reads the HTML so we can find titles, links, etc.
-
-If a payload has a "click" step (click a button after waiting a few
-seconds), the page is opened in a real browser with Selenium instead,
-because requests can only download HTML - it can't click anything.
+  - Selenium:       drives a real (headless) Chrome/Edge, only when a page
+                    needs clicking or JavaScript - requests can't do that
 
 Every scraped item is turned into the same simple shape:
 
     {"type": "link", "text": "About us", "url": "https://example.com/about"}
 
 Using one shape for everything makes printing and saving (JSON/CSV) easy.
+
+Sections in this file, top to bottom:
+  1. Settings and downloading pages with requests
+  2. Browser helpers (Selenium): start, click, search inside iframes
+  3. One function per scrape option (title, links, headings, ...)
+  4. Video: find a video's address (with and without a browser)
+  5. run_payload() - runs every option of a payload
+  6. Printing results, downloading videos, saving JSON/CSV
 """
 
 import csv
@@ -32,6 +38,10 @@ import requests
 from bs4 import BeautifulSoup
 
 from banner import BLUE, BOLD, CYAN, RESET, YELLOW, error, good, info, warning
+
+# ====================================================================
+# 1. Settings and downloading pages with requests
+# ====================================================================
 
 # Pretend to be a normal web browser. Some sites block requests that
 # don't send a User-Agent, or that send Python's default one.
@@ -146,6 +156,12 @@ def fetch_page(url):
     return BeautifulSoup(response.content, "html.parser")
 
 
+# ====================================================================
+# 2. Browser helpers (Selenium)
+#    Selenium is imported inside each function, so Maphinga still runs
+#    without it as long as no browser feature is used.
+# ====================================================================
+
 def start_browser(show_browser):
     """Start Chrome, or Edge if Chrome isn't available, and return it.
 
@@ -164,6 +180,7 @@ def start_browser(show_browser):
     except ImportError:
         raise ScrapeError("Selenium is not installed. Run: pip install -r requirements.txt")
 
+    # Try Chrome first, then Edge (always present on Windows 10/11).
     browsers = [
         ("Chrome", webdriver.ChromeOptions, webdriver.Chrome),
         ("Edge", webdriver.EdgeOptions, webdriver.Edge),
@@ -178,6 +195,7 @@ def start_browser(show_browser):
             # can't start as root, and /dev/shm is often too small.
             options.add_argument("--no-sandbox")
             options.add_argument("--disable-dev-shm-usage")
+        # Same User-Agent as requests, so the site sees one consistent visitor.
         options.add_argument(f"--user-agent={HEADERS['User-Agent']}")
         options.add_argument("--mute-audio")
         # Let videos load without a real person pressing play first.
@@ -203,7 +221,11 @@ def countdown(seconds):
 def run_in_browser(url, show_browser, task):
     """Open url in a browser, run task(driver) on it, and return task's
     result. Takes care of starting/closing the browser and turning browser
-    errors into friendly ScrapeErrors."""
+    errors into friendly ScrapeErrors.
+
+    task is a small function that receives the open browser ("driver") and
+    does the actual work, e.g. clicking and reading the page.
+    """
     from selenium.common.exceptions import TimeoutException, WebDriverException
     from selenium.webdriver.common.by import By
 
@@ -252,11 +274,15 @@ def locate_in_frames(driver, by, value, depth=0):
     from selenium.common.exceptions import WebDriverException
     from selenium.webdriver.common.by import By
 
+    # Look on the current page first.
     matches = driver.find_elements(by, value)
     if matches:
         return matches[0]
     if depth >= BROWSER_FRAME_DEPTH:
         return None
+    # Not here: step into each iframe and search it the same way
+    # (this function calls itself, which handles iframes inside iframes).
+    # MAX_IFRAMES is defined further down, in the video section.
     for frame in driver.find_elements(By.TAG_NAME, "iframe")[:MAX_IFRAMES]:
         try:
             driver.switch_to.frame(frame)
@@ -264,8 +290,8 @@ def locate_in_frames(driver, by, value, depth=0):
             continue  # the iframe vanished or can't be entered
         element = locate_in_frames(driver, by, value, depth + 1)
         if element is not None:
-            return element
-        driver.switch_to.parent_frame()
+            return element  # found: stay inside this iframe
+        driver.switch_to.parent_frame()  # not in this iframe: step back out
     return None
 
 
@@ -280,6 +306,9 @@ def wait_and_click(driver, xpath, wait):
     from selenium.webdriver.common.by import By
 
     countdown(wait)
+
+    # Keep looking for the button for up to BUTTON_FIND_TIMEOUT seconds,
+    # in case the page adds it a little late.
     button = None
     deadline = time.time() + BUTTON_FIND_TIMEOUT
     while time.time() < deadline:
@@ -298,7 +327,7 @@ def wait_and_click(driver, xpath, wait):
         # Something (like a popup) is covering the button, or it isn't
         # "visible" yet: click it with JavaScript, which ignores that.
         driver.execute_script("arguments[0].click();", button)
-    driver.switch_to.default_content()
+    driver.switch_to.default_content()  # back to the main page
     good(f"Clicked the button at {xpath}")
     time.sleep(AFTER_CLICK_WAIT)  # give the page a moment to react
     return True
@@ -313,7 +342,7 @@ def fetch_page_with_browser(url, click):
     """
     def task(driver):
         wait_and_click(driver, click["xpath"], click.get("wait", 0))
-        return driver.page_source
+        return driver.page_source  # the HTML as it is after the click
 
     html = run_in_browser(url, click.get("show_browser", False), task)
     return BeautifulSoup(html, "html.parser")
@@ -324,14 +353,20 @@ def clean(text):
     return re.sub(r"\s+", " ", text or "").strip()
 
 
-# ---------- one function per scrape option ----------
+# ====================================================================
+# 3. One function per scrape option
+#    Each takes the page (soup) and its URL, and returns a list of items.
+#    base_url turns relative addresses like "/about" into full ones.
+# ====================================================================
 
 def scrape_title(soup, base_url):
+    """The text inside the page's <title> tag."""
     title = clean(soup.title.get_text()) if soup.title else ""
     return [{"type": "title", "text": title, "url": ""}] if title else []
 
 
 def scrape_links(soup, base_url):
+    """Every <a href="..."> link: its text and full address."""
     items = []
     for a in soup.find_all("a", href=True):
         # urljoin turns relative links like "/about" into full URLs.
@@ -344,6 +379,7 @@ def scrape_links(soup, base_url):
 
 
 def scrape_headings(soup, base_url):
+    """Every heading, h1 to h6, in page order."""
     items = []
     for tag in soup.find_all(["h1", "h2", "h3", "h4", "h5", "h6"]):
         text = clean(tag.get_text())
@@ -353,6 +389,7 @@ def scrape_headings(soup, base_url):
 
 
 def scrape_images(soup, base_url):
+    """Every <img>: its alt text and full image address."""
     items = []
     for img in soup.find_all("img"):
         # Many sites lazy-load images and keep the real address in data-src.
@@ -367,6 +404,7 @@ def scrape_images(soup, base_url):
 
 
 def scrape_text(soup, base_url):
+    """All the readable text on the page, one item per line."""
     # Work on a copy so removing tags doesn't affect the other options.
     copy = BeautifulSoup(str(soup), "html.parser")
     # Scripts and styles contain code, not readable text, so drop them.
@@ -381,6 +419,7 @@ def scrape_text(soup, base_url):
 
 
 def scrape_css(soup, base_url, selector):
+    """Every element matching the user's CSS selector, e.g. "div.price"."""
     items = []
     for element in soup.select(selector):
         # If the element has a link or image address, keep that too.
@@ -393,7 +432,11 @@ def scrape_css(soup, base_url, selector):
     return items
 
 
-# ---------- video: find a video's URL without a browser ----------
+# ====================================================================
+# 4. Video: find a video's address
+#    grab_video()  - the main way: headless browser, wait, click, read
+#    find_videos() - the backup: no browser, just the page's HTML
+# ====================================================================
 
 # Matches full video URLs written anywhere in a page, e.g. inside a video
 # player's settings: https://cdn.example.com/files/movie.mp4?token=abc
@@ -430,7 +473,7 @@ return {videos: videos.filter(Boolean), files: files};
 """
 
 MAX_IFRAMES = 5      # how many iframes to look inside on each page
-MAX_IFRAME_DEPTH = 2  # how many iframes-inside-iframes to follow
+MAX_IFRAME_DEPTH = 2  # find_videos (no browser): iframes-inside-iframes to follow
 
 
 def resolve_xpath(soup, xpath):
@@ -466,6 +509,7 @@ def media_url(element):
 
 def human_size(num_bytes):
     """Turn a number of bytes into something readable, e.g. 245.3 MB."""
+    # Divide by 1024 until the number is small enough for the unit.
     for unit in ("B", "KB", "MB", "GB"):
         if num_bytes < 1024 or unit == "GB":
             return f"{num_bytes:.0f} {unit}" if unit == "B" else f"{num_bytes:.1f} {unit}"
@@ -636,6 +680,7 @@ def grab_video(url):
     skipped_blob = False
 
     def add(src, page_url):
+        """Remember one video URL (made absolute), ignoring duplicates."""
         nonlocal skipped_blob
         if src.startswith("blob:"):
             # A blob: address only exists inside this browser (the player
@@ -672,6 +717,7 @@ def grab_video(url):
             driver.switch_to.parent_frame()
 
     def task(driver):
+        """Runs inside the open browser: wait, click, then find the video."""
         wait_and_click(driver, VIDEO_BUTTON_XPATH, VIDEO_WAIT)
 
         # 1. The video: at the fixed XPath, else a video.js player
@@ -686,6 +732,8 @@ def grab_video(url):
         deadline = time.time() + VIDEO_FIND_TIMEOUT
         video = None
         while video is None and time.time() < deadline:
+            # Try each way in order; after this loop, `value` says which
+            # one found the video (used in the warning below).
             for by, value in lookups:
                 driver.switch_to.default_content()
                 video = locate_in_frames(driver, by, value)
@@ -727,6 +775,7 @@ def grab_video(url):
         browser_info["cookies"] = driver.get_cookies()
         browser_info["user_agent"] = driver.execute_script("return navigator.userAgent")
 
+    # False = headless: no window, so this also works on a server.
     run_in_browser(url, False, task)
 
     if skipped_blob and not found:
@@ -743,6 +792,10 @@ def grab_video(url):
         session.cookies.set(cookie["name"], cookie["value"], domain=cookie.get("domain"))
     return video_items(session, found)
 
+
+# ====================================================================
+# 5. Running a payload
+# ====================================================================
 
 # Map each option name to the function that handles it.
 SCRAPERS = {
@@ -775,6 +828,7 @@ def run_payload(payload):
         else:
             soup = fetch_page(url)
 
+    # Run each chosen option; its items go under the option's name.
     for option in payload["options"]:
         if option == "video":
             results["video"] = grab_video(url)
@@ -789,6 +843,10 @@ def run_payload(payload):
             results[option] = SCRAPERS[option](soup, url)
     return results
 
+
+# ====================================================================
+# 6. Printing results, downloading videos, saving JSON/CSV
+# ====================================================================
 
 def count_items(results):
     """Total number of items across all sections."""
@@ -827,8 +885,6 @@ def print_results(results, labels):
             print(f"  ... and {hidden} more (save the results to see them all)")
     print()
 
-
-# ---------- downloading a video file ----------
 
 # File extension to use for each kind of video the server says it sends.
 VIDEO_EXTENSIONS = {
@@ -880,8 +936,10 @@ def download_video(item, payload_name, number=None, folder=None, template=None):
     results folder, with number added to the name when a payload found
     several videos. Returns the saved path. Raises ScrapeError on failure.
     """
+    # Reuse the session that found the video (same cookies and User-Agent).
     session = LAST_VIDEO_SESSION or make_session()
     url, referer = item["url"], item.get("referer")
+    # Old-style name, used when the payload has no folder/template.
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     base = os.path.join(RESULTS_DIR, f"{safe_filename(payload_name)}_{stamp}")
     if number is not None:
@@ -899,6 +957,7 @@ def download_video(item, payload_name, number=None, folder=None, template=None):
     if urlparse(url).path.lower().endswith(".m3u8"):
         return download_hls(url, referer, session, target(".mp4"))
 
+    # Start the download, then check what the server is actually sending.
     response = get(session, url, referer=referer, stream=True)
     content_type = response.headers.get("Content-Type", "").split(";")[0].strip().lower()
     if content_type in HLS_TYPES:
@@ -916,8 +975,8 @@ def download_video(item, payload_name, number=None, folder=None, template=None):
         extension = url_ext if url_ext in VIDEO_EXTENSIONS.values() else ".mp4"
     path = target(extension)
 
-    total = int(response.headers.get("Content-Length", 0) or 0)
-    done = 0
+    total = int(response.headers.get("Content-Length", 0) or 0)  # 0 = size unknown
+    done = 0  # bytes saved so far, for the progress line
     try:
         with open(path, "wb") as f:
             # Save the video 1 MB at a time instead of loading it all into memory.
@@ -949,6 +1008,8 @@ def download_hls(url, referer, session, path):
     if not ffmpeg:
         raise ScrapeError("This video is an HLS stream (.m3u8). Install ffmpeg "
                           "(https://ffmpeg.org) to save it as .mp4.")
+    # Build the ffmpeg command line, sending the same Referer and
+    # User-Agent as the browser so the stream's server accepts it.
     headers = f"Referer: {referer}\r\n" if referer else ""
     command = [
         ffmpeg, "-hide_banner", "-loglevel", "error", "-stats",

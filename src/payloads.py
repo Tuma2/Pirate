@@ -13,8 +13,13 @@ A "payload" is a saved scrape job. It is stored as a small dictionary:
             "wait": 12,                     # seconds to wait before clicking
             "show_browser": false
         },
+        "download_dir": null,               # video option: folder for downloads
+        "name_template": null,              # video option: e.g. "Show - {n}"
         "created": "2026-12-19 21:30:00"
     }
+
+Older payloads may lack some of these keys, so the code reads optional
+ones with payload.get(...), which gives None instead of crashing.
 
 All payloads are kept in a list inside payloads.json, so they are still
 there the next time you start Maphinga.
@@ -68,7 +73,10 @@ def save_payloads(payloads):
 
 def add_payload(name, url, options, selector=None, click=None,
                 download_dir=None, name_template=None):
-    """Create a new payload, save it, and return it."""
+    """Create a new payload, save it, and return it.
+
+    The optional arguments are None when the payload doesn't use them.
+    """
     payload = {
         "name": name,
         "url": url,
@@ -79,6 +87,7 @@ def add_payload(name, url, options, selector=None, click=None,
         "name_template": name_template,    # video option: e.g. "Show - {n}"
         "created": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }
+    # Load the list, add the new one, write it all back.
     payloads = load_payloads()
     payloads.append(payload)
     save_payloads(payloads)
@@ -121,6 +130,7 @@ def delete_payload(identifier):
     target = find_payload(identifier)
     if target is None:
         return None
+    # Keep every payload except the one being deleted.
     payloads = [p for p in load_payloads() if p["name"] != target["name"]]
     save_payloads(payloads)
     return target
@@ -138,6 +148,7 @@ def describe_options(payload):
             parts.append(f"Video -> {folder}" if folder else "Video")
         else:
             parts.append(SCRAPE_OPTIONS.get(option, option))
+    # The click step isn't a scrape option, but it's worth showing.
     click = payload.get("click")
     if click:
         parts.append(f"click after {click.get('wait', 0):g}s")

@@ -6,7 +6,9 @@ Run it with:   python main.py           (shows the banner)
 
 This file shows a numbered main menu, reads what you type at the
 "Maphinga > " prompt and calls the right function. You can type a menu
-number (e.g. 1) or a full command (e.g. "create payload"). The real work is done in the other files:
+number (e.g. 1) or a full command (e.g. "create payload").
+
+The real work is done in the other files:
     banner.py   - colours, messages and the startup banner
     payloads.py - saving / loading / deleting payloads
     scraper.py  - downloading pages and scraping data
@@ -75,6 +77,8 @@ def show_menu():
 
 
 # ---------- commands ----------
+# Every command function takes one argument, args: whatever was typed
+# after the command name (e.g. "news" in "use news"), or "" if nothing.
 
 def cmd_help(args):
     """help - list all commands."""
@@ -97,6 +101,7 @@ def cmd_help(args):
     print(f"    {'Menu  Command':<35} Description")
     print(f"    {'----  -------':<35} -----------")
     for name, description in commands:
+        # name[0] is the menu number, name[3:] is the command itself.
         print(f"    {name[0]}     {name[3:]:<29} {description}")
     print()
 
@@ -113,10 +118,12 @@ def ask_folder():
     expanded to full paths. Keeps asking until the folder can be used.
     """
     while True:
+        # strip('"') removes quotes added by Windows' "Copy as path".
         answer = ask("[?] Download folder (e.g. D:\\Videos\\Show):").strip('"')
         if not answer:
             error("The folder can't be empty.")
             continue
+        # ~ -> your home folder, %VAR% -> its value, then a full path.
         folder = os.path.abspath(os.path.expandvars(os.path.expanduser(answer)))
         try:
             os.makedirs(folder, exist_ok=True)
@@ -166,6 +173,7 @@ def cmd_create_payload(args):
         print(f"    {number}) {payloads.SCRAPE_OPTIONS[key]}")
     print()
 
+    # Turn an answer like "1, 3" into option names like ["title", "headings"].
     while True:
         answer = ask("[?] Choose one or more, separated by commas (e.g. 1,2):")
         chosen = []
@@ -190,13 +198,13 @@ def cmd_create_payload(args):
             if not selector:
                 error("The selector can't be empty.")
 
-    # The video option: where to save downloads and how to name them.
+    # 4. The video option: where to save downloads and how to name them.
     download_dir = name_template = None
     if "video" in chosen:
         download_dir = ask_folder()
         name_template = ask_name_template()
 
-    # 4. Optional click step: wait some seconds after the page loads, then
+    # 5. Optional click step: wait some seconds after the page loads, then
     #    click a button (found by its XPath) before scraping.
     #    Not asked when "Video" is the only choice: the video option already
     #    has its button, XPath and wait built in (see scraper.py).
@@ -220,7 +228,7 @@ def cmd_create_payload(args):
         show = ask_yes_no("[?] Show the browser window while it runs?")
         click = {"xpath": xpath, "wait": wait, "show_browser": show}
 
-    # 5. A name. Must be new, and not just a number (numbers are used
+    # 6. A name. Must be new, and not just a number (numbers are used
     #    by "use 1" to mean "the first payload").
     while True:
         name = ask("[?] Payload name:")
@@ -233,6 +241,7 @@ def cmd_create_payload(args):
         else:
             break
 
+    # 7. Save it to payloads.json.
     payload = payloads.add_payload(name, url, chosen, selector, click,
                                    download_dir, name_template)
     good(f"Payload '{payload['name']}' saved ({payloads.describe_options(payload)}).")
@@ -257,12 +266,14 @@ def cmd_show_payloads(args):
     widths = [min(w, 45) for w in widths]
 
     def fit(text, width):
+        """Cut text that's too long for its column, ending with "..."."""
         return text if len(text) <= width else text[:width - 3] + "..."
 
     print()
     print(f"{BOLD}Saved Payloads{RESET}")
     print("==============")
     print()
+    # Header row, a row of dashes under it, then one row per payload.
     print("  " + "  ".join(h.ljust(w) for h, w in zip(headers, widths)))
     print("  " + "  ".join(("-" * len(h)).ljust(w) for h, w in zip(headers, widths)))
     for row in rows:
@@ -299,7 +310,7 @@ def cmd_execute(args):
 
     url = selected["url"]
 
-    # Be polite: check robots.txt first and warn if scraping is not allowed.
+    # 1. Be polite: check robots.txt first and warn if scraping is not allowed.
     allowed = scraper.check_robots(url)
     if allowed is False:
         warning("robots.txt says this page should NOT be scraped.")
@@ -309,12 +320,13 @@ def cmd_execute(args):
     elif allowed is None:
         warning("Could not check robots.txt for this site.")
 
-    # Video payloads: ask once, up front, whether to download. After this
+    # 2. Video payloads: ask once, up front, whether to download. After this
     # the run needs no more answers, so you can leave it to work.
     is_video = "video" in selected["options"]
     download = is_video and ask_yes_no("[?] Download the video(s) this run finds?", default=True)
 
-    started = time.time()
+    # 3. Run the payload (this is where the scraping happens).
+    started = time.time()  # for the "Time" line of the summary
     info(f"Connecting to {url}...")
     try:
         results = scraper.run_payload(selected)
@@ -322,11 +334,12 @@ def cmd_execute(args):
         error(str(e))
         return
 
+    # 4. Show what was found.
     total = scraper.count_items(results)
     good(f"Scraped {total} item{'' if total == 1 else 's'}")
     scraper.print_results(results, payloads.SCRAPE_OPTIONS)
 
-    # Video payloads: download the video, then show a short summary.
+    # 5. Video payloads: download the video, then show a short summary.
     # (No "save results?" question: the video file is the result.)
     if is_video:
         videos = results.get("video") or []
@@ -334,7 +347,7 @@ def cmd_execute(args):
         print_summary(selected, len(videos), saved, time.time() - started)
         return
 
-    # Other payloads: offer to save the results to a file.
+    # 5. Other payloads: offer to save the results to a file.
     if total == 0:
         return
     while True:
@@ -353,7 +366,10 @@ def cmd_execute(args):
 
 def download_videos(videos):
     """Download every video found into the payload's download folder.
-    Returns the list of saved file paths."""
+    Returns the list of saved file paths.
+
+    A failed download shows a red [-] message and the others carry on.
+    """
     # Number the files only when there is more than one (old-style names).
     chosen = [(None, videos[0])] if len(videos) == 1 else list(enumerate(videos, start=1))
 
@@ -374,7 +390,7 @@ def download_videos(videos):
 
 def print_summary(payload, found, saved, seconds):
     """Print a mini summary at the end of a video payload run."""
-    minutes, secs = divmod(int(seconds), 60)
+    minutes, secs = divmod(int(seconds), 60)  # e.g. 95s -> 1m 35s
     print()
     print(f"{BOLD}Summary{RESET}")
     print("=======")
@@ -400,6 +416,7 @@ def cmd_delete_payload(args):
         payload = pick_payload("delete")
         if payload is None:
             return
+    # Deleting can't be undone, so always confirm first.
     if not ask_yes_no(f"[?] Delete payload '{payload['name']}'?"):
         info("Cancelled.")
         return
@@ -445,7 +462,7 @@ def handle(line):
     """
     words = line.split()
     if not words:
-        return True
+        return True  # empty line: just show the menu again
 
     first = words[0].lower()
     if first in ("exit", "quit", "0"):
@@ -476,6 +493,7 @@ def prompt_text():
 
 
 def main():
+    """Start Maphinga: banner, then the menu loop until the user exits."""
     banner.setup_terminal()
 
     if "--quiet" not in sys.argv:
