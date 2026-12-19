@@ -847,30 +847,63 @@ def safe_filename(name):
     return re.sub(r"[^A-Za-z0-9_-]+", "_", name).strip("_") or "payload"
 
 
-def download_video(item, payload_name, number=None):
-    """Download one video result into the results folder.
+def next_video_path(folder, template, extension):
+    """Work out the next file name in a numbered series.
 
-    item is a result from the video option. number is added to the
-    filename when a payload found several videos. Returns the saved path.
-    Raises ScrapeError if the download fails.
+    template is the user's naming convention with {n} where the number
+    goes, e.g. "Show - {n}". We look at the files already in the folder
+    ("Show - 01.mp4", "Show - 07.mkv", ...), take the highest number and
+    add 1, so numbering carries on across runs. Numbers are padded to two
+    digits (01, 02, ...) so files sort in the right order.
+    """
+    # Build a pattern from the template: everything matched literally,
+    # except {n}, which matches any number.
+    prefix, _, suffix = template.partition("{n}")
+    pattern = re.compile(re.escape(prefix) + r"(\d+)" + re.escape(suffix) + r"\.\w+", re.IGNORECASE)
+
+    highest = 0
+    for filename in os.listdir(folder):
+        match = pattern.fullmatch(filename)
+        if match:
+            highest = max(highest, int(match.group(1)))
+
+    name = template.replace("{n}", f"{highest + 1:02d}")
+    return os.path.join(folder, name + extension)
+
+
+def download_video(item, payload_name, number=None, folder=None, template=None):
+    """Download one video result.
+
+    item is a result from the video option. If folder and template (the
+    naming convention, e.g. "Show - {n}") are given, the video is saved
+    there with the next number in the series. Otherwise it goes in the
+    results folder, with number added to the name when a payload found
+    several videos. Returns the saved path. Raises ScrapeError on failure.
     """
     session = LAST_VIDEO_SESSION or make_session()
     url, referer = item["url"], item.get("referer")
-    os.makedirs(RESULTS_DIR, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     base = os.path.join(RESULTS_DIR, f"{safe_filename(payload_name)}_{stamp}")
     if number is not None:
         base += f"_{number}"
 
+    def target(extension):
+        """Where to save the file, now that we know its extension."""
+        if folder and template:
+            os.makedirs(folder, exist_ok=True)
+            return next_video_path(folder, template, extension)
+        os.makedirs(RESULTS_DIR, exist_ok=True)
+        return base + extension
+
     # HLS streams (.m3u8) are playlists of many small pieces, not one file.
     if urlparse(url).path.lower().endswith(".m3u8"):
-        return download_hls(url, referer, session, base + ".mp4")
+        return download_hls(url, referer, session, target(".mp4"))
 
     response = get(session, url, referer=referer, stream=True)
     content_type = response.headers.get("Content-Type", "").split(";")[0].strip().lower()
     if content_type in HLS_TYPES:
         response.close()
-        return download_hls(url, referer, session, base + ".mp4")
+        return download_hls(url, referer, session, target(".mp4"))
     if content_type.startswith("text/"):
         response.close()
         raise ScrapeError("The server sent a web page instead of a video. "
@@ -881,7 +914,7 @@ def download_video(item, payload_name, number=None):
     if not extension:
         url_ext = os.path.splitext(urlparse(url).path)[1].lower()
         extension = url_ext if url_ext in VIDEO_EXTENSIONS.values() else ".mp4"
-    path = base + extension
+    path = target(extension)
 
     total = int(response.headers.get("Content-Length", 0) or 0)
     done = 0

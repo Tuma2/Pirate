@@ -12,7 +12,9 @@ number (e.g. 1) or a full command (e.g. "create payload"). The real work is done
     scraper.py  - downloading pages and scraping data
 """
 
+import os
 import sys
+import time
 
 import banner
 import payloads
@@ -104,6 +106,49 @@ def cmd_banner(args):
     banner.print_banner(len(payloads.load_payloads()))
 
 
+def ask_folder():
+    """Ask for the folder videos are downloaded into, and create it.
+
+    Accepts things like ~/Videos or %USERPROFILE%\\Videos, which are
+    expanded to full paths. Keeps asking until the folder can be used.
+    """
+    while True:
+        answer = ask("[?] Download folder (e.g. D:\\Videos\\Show):").strip('"')
+        if not answer:
+            error("The folder can't be empty.")
+            continue
+        folder = os.path.abspath(os.path.expandvars(os.path.expanduser(answer)))
+        try:
+            os.makedirs(folder, exist_ok=True)
+        except OSError as e:
+            error(f"Can't create that folder: {e.strerror or e}")
+            continue
+        if not os.access(folder, os.W_OK):
+            error("That folder can't be written to.")
+            continue
+        return folder
+
+
+def ask_name_template():
+    """Ask for the naming convention, e.g. "Show - {n}" -> Show - 01.mp4.
+
+    {n} is where the number goes; it's added at the end if missing.
+    """
+    forbidden = '\\/:*?"<>|'  # characters Windows doesn't allow in filenames
+    while True:
+        template = ask("[?] File name, use {n} for the number (e.g. Show - {n}):")
+        if not template:
+            error("The name can't be empty.")
+        elif any(ch in forbidden for ch in template):
+            error(f"File names can't contain any of these: {' '.join(forbidden)}")
+        else:
+            if "{n}" not in template:
+                template += " {n}"
+            example = template.replace("{n}", "01")
+            info(f"Videos will be saved as '{example}.mp4', '{template.replace('{n}', '02')}.mp4', ...")
+            return template
+
+
 def cmd_create_payload(args):
     """create payload - ask a few questions and save a new payload."""
     # 1. The URL. Keep asking until it looks valid.
@@ -145,6 +190,12 @@ def cmd_create_payload(args):
             if not selector:
                 error("The selector can't be empty.")
 
+    # The video option: where to save downloads and how to name them.
+    download_dir = name_template = None
+    if "video" in chosen:
+        download_dir = ask_folder()
+        name_template = ask_name_template()
+
     # 4. Optional click step: wait some seconds after the page loads, then
     #    click a button (found by its XPath) before scraping.
     #    Not asked when "Video" is the only choice: the video option already
@@ -182,7 +233,8 @@ def cmd_create_payload(args):
         else:
             break
 
-    payload = payloads.add_payload(name, url, chosen, selector, click)
+    payload = payloads.add_payload(name, url, chosen, selector, click,
+                                   download_dir, name_template)
     good(f"Payload '{payload['name']}' saved ({payloads.describe_options(payload)}).")
     info("Choose 4 to run it now, or 3 to select it.")
 
@@ -257,6 +309,7 @@ def cmd_execute(args):
     elif allowed is None:
         warning("Could not check robots.txt for this site.")
 
+    started = time.time()
     info(f"Connecting to {url}...")
     try:
         results = scraper.run_payload(selected)
@@ -268,12 +321,15 @@ def cmd_execute(args):
     good(f"Scraped {total} item{'' if total == 1 else 's'}")
     scraper.print_results(results, payloads.SCRAPE_OPTIONS)
 
-    # Offer to download the video file(s) found by the video option.
-    videos = results.get("video") or []
-    if videos:
-        offer_video_download(videos)
+    # Video payloads: download the video, then show a short summary.
+    # (No "save results?" question: the video file is the result.)
+    if "video" in selected["options"]:
+        videos = results.get("video") or []
+        saved = offer_video_download(videos) if videos else []
+        print_summary(selected, len(videos), saved, time.time() - started)
+        return
 
-    # Offer to save the results to a file.
+    # Other payloads: offer to save the results to a file.
     if total == 0:
         return
     while True:
@@ -292,29 +348,52 @@ def cmd_execute(args):
 
 def offer_video_download(videos):
     """Ask whether to download the video(s) found, then save them in the
-    results folder (e.g. results/test_20261219_221500.mp4)."""
+    payload's download folder. Returns the list of saved file paths."""
     if len(videos) == 1:
         if not ask_yes_no("[?] Download the video?", default=True):
-            return
+            return []
         chosen = [(None, videos[0])]
     else:
         answer = ask(f"[?] Download which video? (1-{len(videos)}, 'all', Enter to skip):").lower()
         if not answer:
-            return
+            return []
         if answer == "all":
             chosen = list(enumerate(videos, start=1))
         elif answer.isdigit() and 1 <= int(answer) <= len(videos):
             chosen = [(int(answer), videos[int(answer) - 1])]
         else:
             error("Not a valid choice; skipping the download.")
-            return
+            return []
 
+    saved = []
     for number, video in chosen:
         try:
-            path = scraper.download_video(video, selected["name"], number)
+            path = scraper.download_video(
+                video, selected["name"], number,
+                folder=selected.get("download_dir"),
+                template=selected.get("name_template"),
+            )
             good(f"Video saved to {path}")
+            saved.append(path)
         except scraper.ScrapeError as e:
             error(str(e))
+    return saved
+
+
+def print_summary(payload, found, saved, seconds):
+    """Print a mini summary at the end of a video payload run."""
+    minutes, secs = divmod(int(seconds), 60)
+    print()
+    print(f"{BOLD}Summary{RESET}")
+    print("=======")
+    print(f"  {'Payload':<9} {payload['name']}")
+    print(f"  {'Page':<9} {payload['url']}")
+    print(f"  {'Videos':<9} {found} found, {len(saved)} downloaded")
+    for path in saved:
+        size = scraper.human_size(os.path.getsize(path))
+        print(f"  {'Saved':<9} {path} ({size})")
+    print(f"  {'Time':<9} {f'{minutes}m {secs}s' if minutes else f'{secs}s'}")
+    print()
 
 
 def cmd_delete_payload(args):

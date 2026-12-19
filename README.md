@@ -101,9 +101,34 @@ Each video found is listed with its type and size, e.g.
 "found on" is the page the video came from; some servers only serve the video
 to requests that send that page as the `Referer` header.
 
-After the results, Maphinga asks **Download the video?** (Enter = yes) and
-saves it as `results/<payload>_<date>.mp4`, using the same Referer, cookies and
-user agent as the browser. Video links often expire after a few minutes, so
+When you create a video payload, Maphinga also asks where to save videos and
+how to name them:
+
+```
+[?] Download folder (e.g. D:\Videos\Show): D:\Videos\Clips
+[?] File name, use {n} for the number (e.g. Show - {n}): Clip {n}
+[*] Videos will be saved as 'Clip 01.mp4', 'Clip 02.mp4', ...
+```
+
+The folder is created if it doesn't exist. After the results, Maphinga asks
+**Download the video?** (Enter = yes) and saves it with the next free number:
+it looks at the files already in the folder, so the first run saves
+`Clip 01.mp4`, the next `Clip 02.mp4`, and so on, even after a restart. It
+uses the same Referer, cookies and user agent as the browser.
+
+Video payloads don't ask to save JSON/CSV results; instead each run ends with
+a mini summary:
+
+```
+Summary
+=======
+  Payload   clips
+  Page      https://www.w3schools.com/html/html5_video.asp
+  Videos    1 found, 1 downloaded
+  Saved     D:\Videos\Clips\Clip 03.mp4 (770.0 KB)
+  Time      31s
+``` (Video payloads
+made before this feature save to `src/results/<payload>_<date>.mp4`.) Video links often expire after a few minutes, so
 download straight away rather than saving the URL for later. HLS streams
 (`.m3u8`) need [ffmpeg](https://ffmpeg.org) installed to be saved as `.mp4`.
 

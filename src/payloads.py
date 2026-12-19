@@ -66,7 +66,8 @@ def save_payloads(payloads):
         json.dump(payloads, f, indent=4)
 
 
-def add_payload(name, url, options, selector=None, click=None):
+def add_payload(name, url, options, selector=None, click=None,
+                download_dir=None, name_template=None):
     """Create a new payload, save it, and return it."""
     payload = {
         "name": name,
@@ -74,6 +75,8 @@ def add_payload(name, url, options, selector=None, click=None):
         "options": options,
         "selector": selector,
         "click": click,
+        "download_dir": download_dir,      # video option: where videos are saved
+        "name_template": name_template,    # video option: e.g. "Show - {n}"
         "created": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }
     payloads = load_payloads()
@@ -131,7 +134,8 @@ def describe_options(payload):
         if option == "css":
             parts.append(f"CSS: {payload.get('selector')}")
         elif option == "video":
-            parts.append("Video")
+            folder = payload.get("download_dir")
+            parts.append(f"Video -> {folder}" if folder else "Video")
         else:
             parts.append(SCRAPE_OPTIONS.get(option, option))
     click = payload.get("click")
