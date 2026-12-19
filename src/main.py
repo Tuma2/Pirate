@@ -1,8 +1,384 @@
-import os
-import random
+"""
+main.py - The Maphinga command prompt.
+
+Run it with:   python main.py           (shows the banner)
+          or:  python main.py --quiet   (skips the banner)
+
+This file shows a numbered main menu, reads what you type at the
+"Maphinga > " prompt and calls the right function. You can type a menu
+number (e.g. 1) or a full command (e.g. "create payload"). The real work is done in the other files:
+    banner.py   - colours, messages and the startup banner
+    payloads.py - saving / loading / deleting payloads
+    scraper.py  - downloading pages and scraping data
+"""
+
 import sys
-import banner as b
+
+import banner
+import payloads
+import scraper
+from banner import BOLD, RED, RESET, error, good, info, warning
+
+# The payload chosen with "use". None means nothing is selected yet.
+selected = None
+
+
+# ---------- small helpers ----------
+
+def ask(question):
+    """Ask the user a question and return their answer without extra spaces."""
+    return input(f"{question} ").strip()
+
+
+def ask_yes_no(question, default=False):
+    """Ask a y/n question. Pressing Enter picks the default."""
+    hint = "[Y/n]" if default else "[y/N]"
+    answer = ask(f"{question} {hint}").lower()
+    if not answer:
+        return default
+    return answer in ("y", "yes")
+
+
+def pick_payload(action):
+    """Show the saved payloads and ask the user to choose one.
+
+    action is a word used in the question, e.g. "use" or "delete".
+    Returns the chosen payload, or None if there are none / user cancelled.
+    """
+    if not payloads.load_payloads():
+        info("No payloads saved yet. Choose 1 to create one.")
+        return None
+    cmd_show_payloads("")
+    while True:
+        answer = ask(f"[?] Which payload do you want to {action}? (number or name, Enter to cancel):")
+        if not answer:
+            info("Cancelled.")
+            return None
+        payload = payloads.find_payload(answer)
+        if payload:
+            return payload
+        error(f"No payload found matching '{answer}'.")
+
+
+# ---------- the main menu ----------
+
+def show_menu():
+    """Print the numbered main menu."""
+    print()
+    print(f"{BOLD}Main Menu{RESET}")
+    print("=========")
+    for number, (label, _) in MENU.items():
+        print(f"    {number}) {label}")
+    print()
+
+
+# ---------- commands ----------
+
+def cmd_help(args):
+    """help - list all commands."""
+    commands = [
+        ("1  create payload", "Create and save a new scrape payload"),
+        ("2  show payloads", "List all saved payloads"),
+        ("3  use <name|number>", "Select a payload to work with"),
+        ("4  execute", "Run the selected payload and show the results"),
+        ("5  delete payload <name|number>", "Delete a saved payload"),
+        ("6  banner", "Show the banner again"),
+        ("7  help", "Show this help message"),
+        ("0  exit / quit", "Close Maphinga"),
+    ]
+    print()
+    print(f"{BOLD}Core Commands{RESET}")
+    print("=============")
+    print()
+    print("You can type the menu number or the full command.")
+    print()
+    print(f"    {'Menu  Command':<35} Description")
+    print(f"    {'----  -------':<35} -----------")
+    for name, description in commands:
+        print(f"    {name[0]}     {name[3:]:<29} {description}")
+    print()
+
+
+def cmd_banner(args):
+    """banner - show the banner again."""
+    banner.print_banner(len(payloads.load_payloads()))
+
+
+def cmd_create_payload(args):
+    """create payload - ask a few questions and save a new payload."""
+    # 1. The URL. Keep asking until it looks valid.
+    while True:
+        url = ask("[?] Target URL (http:// or https://):")
+        if scraper.is_valid_url(url):
+            break
+        error("The URL must start with http:// or https:// (e.g. https://example.com).")
+
+    # 2. What to scrape. Show a numbered menu; several choices are allowed.
+    keys = list(payloads.SCRAPE_OPTIONS.keys())
+    print()
+    print("What do you want to scrape?")
+    for number, key in enumerate(keys, start=1):
+        print(f"    {number}) {payloads.SCRAPE_OPTIONS[key]}")
+    print()
+
+    while True:
+        answer = ask("[?] Choose one or more, separated by commas (e.g. 1,2):")
+        chosen = []
+        valid = bool(answer)
+        for part in answer.split(","):
+            part = part.strip()
+            if part.isdigit() and 1 <= int(part) <= len(keys):
+                key = keys[int(part) - 1]
+                if key not in chosen:
+                    chosen.append(key)
+            else:
+                valid = False
+        if valid and chosen:
+            break
+        error(f"Please enter numbers between 1 and {len(keys)}.")
+
+    # 3. If they picked "custom CSS selector", ask for the selector.
+    selector = None
+    if "css" in chosen:
+        while not selector:
+            selector = ask("[?] CSS selector (e.g. div.price, h2 > a):")
+            if not selector:
+                error("The selector can't be empty.")
+
+    # 4. A name. Must be new, and not just a number (numbers are used
+    #    by "use 1" to mean "the first payload").
+    while True:
+        name = ask("[?] Payload name:")
+        if not name:
+            error("The name can't be empty.")
+        elif name.isdigit():
+            error("The name can't be only numbers.")
+        elif payloads.name_exists(name):
+            error(f"A payload called '{name}' already exists.")
+        else:
+            break
+
+    payload = payloads.add_payload(name, url, chosen, selector)
+    good(f"Payload '{payload['name']}' saved ({payloads.describe_options(payload)}).")
+    info("Choose 4 to run it now, or 3 to select it.")
+
+
+def cmd_show_payloads(args):
+    """show payloads - print every saved payload in a numbered table."""
+    saved = payloads.load_payloads()
+    if not saved:
+        info("No payloads saved yet. Type 'create payload' to make one.")
+        return
+
+    # Work out how wide each column needs to be so everything lines up.
+    rows = []
+    for number, p in enumerate(saved, start=1):
+        rows.append([str(number), p["name"], p["url"],
+                     payloads.describe_options(p), p.get("created", "")])
+    headers = ["#", "Name", "URL", "Scrapes", "Created"]
+    widths = [max(len(row[i]) for row in rows + [headers]) for i in range(len(headers))]
+    # Keep very long URLs / option lists from making the table too wide.
+    widths = [min(w, 45) for w in widths]
+
+    def fit(text, width):
+        return text if len(text) <= width else text[:width - 3] + "..."
+
+    print()
+    print(f"{BOLD}Saved Payloads{RESET}")
+    print("==============")
+    print()
+    print("  " + "  ".join(h.ljust(w) for h, w in zip(headers, widths)))
+    print("  " + "  ".join(("-" * len(h)).ljust(w) for h, w in zip(headers, widths)))
+    for row in rows:
+        print("  " + "  ".join(fit(c, w).ljust(w) for c, w in zip(row, widths)))
+    print()
+
+
+def cmd_use(args):
+    """use <name|number> - select a payload."""
+    global selected
+    if args:
+        payload = payloads.find_payload(args)
+        if payload is None:
+            error(f"No payload found matching '{args}'. Choose 2 to list them.")
+            return
+    else:
+        # No name given (e.g. picked from the menu): let the user choose.
+        payload = pick_payload("use")
+        if payload is None:
+            return
+    selected = payload
+    good(f"Using payload '{payload['name']}' -> {payload['url']}")
+
+
+def cmd_execute(args):
+    """execute - run the selected payload."""
+    global selected
+    if selected is None:
+        # Nothing selected yet: ask which payload to run instead of failing.
+        info("No payload selected yet.")
+        selected = pick_payload("run")
+        if selected is None:
+            return
+
+    url = selected["url"]
+
+    # Be polite: check robots.txt first and warn if scraping is not allowed.
+    allowed = scraper.check_robots(url)
+    if allowed is False:
+        warning("robots.txt says this page should NOT be scraped.")
+        if not ask_yes_no("[?] Continue anyway?"):
+            info("Cancelled.")
+            return
+    elif allowed is None:
+        warning("Could not check robots.txt for this site.")
+
+    info(f"Connecting to {url}...")
+    try:
+        results = scraper.run_payload(selected)
+    except scraper.ScrapeError as e:
+        error(str(e))
+        return
+
+    total = scraper.count_items(results)
+    good(f"Scraped {total} item{'' if total == 1 else 's'}")
+    scraper.print_results(results, payloads.SCRAPE_OPTIONS)
+
+    # Offer to save the results to a file.
+    if total == 0:
+        return
+    while True:
+        choice = ask("[?] Save results? (json / csv / n):").lower()
+        if choice in ("", "n", "no"):
+            return
+        if choice in ("json", "csv"):
+            break
+        error("Please type json, csv or n.")
+    try:
+        path = scraper.save_results(results, selected["name"], choice)
+        good(f"Results saved to {path}")
+    except OSError as e:
+        error(f"Could not save the file: {e}")
+
+
+def cmd_delete_payload(args):
+    """delete payload <name|number> - remove a saved payload."""
+    global selected
+    if args:
+        payload = payloads.find_payload(args)
+        if payload is None:
+            error(f"No payload found matching '{args}'.")
+            return
+    else:
+        payload = pick_payload("delete")
+        if payload is None:
+            return
+    if not ask_yes_no(f"[?] Delete payload '{payload['name']}'?"):
+        info("Cancelled.")
+        return
+    payloads.delete_payload(payload["name"])
+    # If we just deleted the selected payload, unselect it.
+    if selected and selected["name"] == payload["name"]:
+        selected = None
+    good(f"Deleted payload '{payload['name']}'.")
+
+
+# Every command, mapped to the function that runs it. Two-word commands
+# like "show payloads" are listed in full.
+COMMANDS = {
+    "help": cmd_help,
+    "?": cmd_help,
+    "banner": cmd_banner,
+    "create payload": cmd_create_payload,
+    "show payloads": cmd_show_payloads,
+    "use": cmd_use,
+    "execute": cmd_execute,
+    "run": cmd_execute,  # msf users often type "run"
+    "delete payload": cmd_delete_payload,
+}
+
+# The numbered main menu: number -> (label shown, function to run).
+# "0" (exit) is handled separately in handle().
+MENU = {
+    "1": ("Create payload", cmd_create_payload),
+    "2": ("Show payloads", cmd_show_payloads),
+    "3": ("Use (select) a payload", cmd_use),
+    "4": ("Execute selected payload", cmd_execute),
+    "5": ("Delete a payload", cmd_delete_payload),
+    "6": ("Show banner", cmd_banner),
+    "7": ("Help", cmd_help),
+    "0": ("Exit", None),
+}
+
+
+def handle(line):
+    """Work out which command was typed and run it.
+
+    Returns False when the program should stop, True otherwise.
+    """
+    words = line.split()
+    if not words:
+        return True
+
+    first = words[0].lower()
+    if first in ("exit", "quit", "0"):
+        return False
+
+    # A menu number on its own, e.g. "1" -> create payload.
+    if len(words) == 1 and first in MENU:
+        MENU[first][1]("")
+        return True
+
+    # Try two-word commands first ("show payloads"), then one-word ones ("use").
+    # Whatever is left over is passed to the command as its argument.
+    two = " ".join(words[:2]).lower()
+    if two in COMMANDS:
+        COMMANDS[two](" ".join(words[2:]))
+    elif first in COMMANDS:
+        COMMANDS[first](" ".join(words[1:]))
+    else:
+        error(f"Unknown command: {line}. Choose a number from the menu, or type 'help'.")
+    return True
+
+
+def prompt_text():
+    """The prompt: 'Maphinga > ' or 'Maphinga (payload) > '."""
+    if selected:
+        return f"{BOLD}Maphinga{RESET} ({RED}{selected['name']}{RESET}) > "
+    return f"{BOLD}Maphinga{RESET} > "
+
+
+def main():
+    banner.setup_terminal()
+
+    if "--quiet" not in sys.argv:
+        banner.print_banner(len(payloads.load_payloads()))
+
+    # The main loop: show the menu, read a choice, run it. Repeat until
+    # the user chooses 0 / exit / quit or presses Ctrl+C.
+    while True:
+        show_menu()
+        try:
+            line = input(prompt_text()).strip()
+        except (KeyboardInterrupt, EOFError):
+            # Ctrl+C (or Ctrl+D / end of input) at the prompt closes the program.
+            print()
+            break
+
+        try:
+            if not handle(line):
+                break
+        except KeyboardInterrupt:
+            # Ctrl+C while a command is asking questions or scraping just
+            # cancels that command and returns to the prompt.
+            print()
+            info("Cancelled.")
+        except EOFError:
+            print()
+            break
+
+    info("Goodbye!")
 
 
 if __name__ == "__main__":
-    b.main()
+    main()
