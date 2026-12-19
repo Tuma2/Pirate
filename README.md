@@ -110,8 +110,10 @@ how to name them:
 [*] Videos will be saved as 'Clip 01.mp4', 'Clip 02.mp4', ...
 ```
 
-The folder is created if it doesn't exist. After the results, Maphinga asks
-**Download the video?** (Enter = yes) and saves it with the next free number:
+The folder is created if it doesn't exist. When you run a video payload,
+Maphinga asks **once, at the start**, *Download the video(s) this run finds?*
+(Enter = yes); after that the run needs no more answers. Each video is saved
+with the next free number:
 it looks at the files already in the folder, so the first run saves
 `Clip 01.mp4`, the next `Clip 02.mp4`, and so on, even after a restart. It
 uses the same Referer, cookies and user agent as the browser.

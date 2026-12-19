@@ -309,6 +309,11 @@ def cmd_execute(args):
     elif allowed is None:
         warning("Could not check robots.txt for this site.")
 
+    # Video payloads: ask once, up front, whether to download. After this
+    # the run needs no more answers, so you can leave it to work.
+    is_video = "video" in selected["options"]
+    download = is_video and ask_yes_no("[?] Download the video(s) this run finds?", default=True)
+
     started = time.time()
     info(f"Connecting to {url}...")
     try:
@@ -323,9 +328,9 @@ def cmd_execute(args):
 
     # Video payloads: download the video, then show a short summary.
     # (No "save results?" question: the video file is the result.)
-    if "video" in selected["options"]:
+    if is_video:
         videos = results.get("video") or []
-        saved = offer_video_download(videos) if videos else []
+        saved = download_videos(videos) if download and videos else []
         print_summary(selected, len(videos), saved, time.time() - started)
         return
 
@@ -346,24 +351,11 @@ def cmd_execute(args):
         error(f"Could not save the file: {e}")
 
 
-def offer_video_download(videos):
-    """Ask whether to download the video(s) found, then save them in the
-    payload's download folder. Returns the list of saved file paths."""
-    if len(videos) == 1:
-        if not ask_yes_no("[?] Download the video?", default=True):
-            return []
-        chosen = [(None, videos[0])]
-    else:
-        answer = ask(f"[?] Download which video? (1-{len(videos)}, 'all', Enter to skip):").lower()
-        if not answer:
-            return []
-        if answer == "all":
-            chosen = list(enumerate(videos, start=1))
-        elif answer.isdigit() and 1 <= int(answer) <= len(videos):
-            chosen = [(int(answer), videos[int(answer) - 1])]
-        else:
-            error("Not a valid choice; skipping the download.")
-            return []
+def download_videos(videos):
+    """Download every video found into the payload's download folder.
+    Returns the list of saved file paths."""
+    # Number the files only when there is more than one (old-style names).
+    chosen = [(None, videos[0])] if len(videos) == 1 else list(enumerate(videos, start=1))
 
     saved = []
     for number, video in chosen:
