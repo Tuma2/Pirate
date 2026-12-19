@@ -927,6 +927,68 @@ def next_video_path(folder, template, extension):
     return os.path.join(folder, name + extension)
 
 
+# The first bytes ("signature") of common video files. Every real video
+# file starts with one of these, so we can tell a video from, say, an
+# error page that was saved by mistake.
+def video_format(head):
+    """Name the video format from a file's first bytes, or None if they
+    don't look like any video format we know."""
+    if head[4:8] == b"ftyp":
+        return "MP4"                       # also .mov / .m4v
+    if head[4:8] in (b"moov", b"mdat", b"free", b"wide"):
+        return "QuickTime"                 # older .mov files
+    if head.startswith(b"\x1a\x45\xdf\xa3"):
+        return "WebM/MKV"
+    if head.startswith(b"OggS"):
+        return "Ogg"
+    if head.startswith(b"FLV"):
+        return "FLV"
+    if head.startswith(b"RIFF") and head[8:11] == b"AVI":
+        return "AVI"
+    if head[:1] == b"\x47" and len(head) > 188 and head[188:189] == b"\x47":
+        return "MPEG-TS"                   # stream pieces start with 0x47
+    return None
+
+
+def verify_download(path, expected_size=0):
+    """Success check, run after a download finishes.
+
+    Checks that the file:
+      1. isn't empty,
+      2. is as big as the server said it would be (when it said),
+      3. starts like a real video file.
+    Returns a short description, e.g. "MP4, 245.3 MB". Raises ScrapeError
+    (and deletes the file) if the download is incomplete or not a video.
+    """
+    size = os.path.getsize(path)
+
+    def fail(reason):
+        os.remove(path)  # don't keep a broken file around
+        raise ScrapeError(f"Download check failed: {reason}")
+
+    # 1. Empty file: nothing was downloaded.
+    if size == 0:
+        fail("the file is empty.")
+    # 2. Smaller than announced: the connection ended early.
+    if expected_size and size < expected_size:
+        fail(f"incomplete, got {human_size(size)} of {human_size(expected_size)}. "
+             "Run the payload again.")
+
+    # 3. Read the first bytes and compare them with known video signatures.
+    with open(path, "rb") as f:
+        head = f.read(512)
+    kind = video_format(head)
+    if kind is None:
+        if head.lstrip().startswith(b"<"):
+            fail("the server sent a web page, not a video. The link has "
+                 "probably expired: run the payload again.")
+        # Unknown, but not obviously wrong: keep it and tell the user.
+        warning("Couldn't recognise the video format; the file was kept, "
+                "but check that it plays.")
+        return human_size(size)
+    return f"{kind}, {human_size(size)}"
+
+
 def download_video(item, payload_name, number=None, folder=None, template=None):
     """Download one video result.
 
@@ -997,7 +1059,14 @@ def download_video(item, payload_name, number=None, folder=None, template=None):
             os.remove(path)
         if isinstance(e, KeyboardInterrupt):
             raise  # let main.py show "Cancelled."
+        if isinstance(e, (requests.exceptions.Timeout, requests.exceptions.ConnectionError)):
+            # No data arrived for TIMEOUT seconds, or the connection dropped.
+            raise ScrapeError(f"Download stalled or the connection dropped after "
+                              f"{human_size(done)}. Run the payload again.")
         raise ScrapeError(f"Download failed: {e}")
+
+    # Success check: complete, and really a video?
+    good(f"Download check passed ({verify_download(path, total)})")
     return path
 
 
@@ -1023,6 +1092,10 @@ def download_hls(url, referer, session, path):
         if os.path.exists(path):
             os.remove(path)
         raise ScrapeError("ffmpeg could not download the stream.")
+    if not os.path.exists(path):
+        raise ScrapeError("ffmpeg finished but didn't create the file.")
+    # Success check (ffmpeg doesn't tell us the size in advance).
+    good(f"Download check passed ({verify_download(path)})")
     return path
 
 
